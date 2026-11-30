@@ -293,8 +293,12 @@ fn the_background_worker_retries_a_deferred_land() {
 
     commit(&path, "a.txt", "one\ntwo\nthree\nfour\n", "append to a");
     std::fs::write(e.main.join("a.txt"), "half-done edit in main\n").unwrap();
+    let started = Instant::now();
     let (code, _) = run(&e, &path, &["hook", "stop"], &env, Some(&input));
     assert_eq!(code, 0);
+    // The worker may retry for a minute. The hook itself must return at once, or Claude Code
+    // waits on it at the end of the turn.
+    assert!(started.elapsed() < Duration::from_secs(10), "the Stop hook waited for its worker: {:?}", started.elapsed());
     // Wait until the lander has tried once and deferred, then let the person finish their edit.
     let t0 = Instant::now();
     loop {
@@ -450,8 +454,13 @@ fn session_end_removes_only_the_owners_finished_worktree() {
     let e = setup("owner");
     let (_s1, p1) = session(&e, "cbcb0001");
     let (ps, ms) = hook_env(&e, &p1);
-    let env = |owner: &'static str| {
-        vec![("BERTH", "1"), ("BERTH_SESSION_WT", ps.clone()), ("BERTH_MAIN", ms.clone()), ("BERTH_CLAUDE_SESSION_ID", owner.to_string())]
+    let env = |owner: &str| -> Vec<(&'static str, String)> {
+        vec![
+            ("BERTH", "1".to_string()),
+            ("BERTH_SESSION_WT", ps.clone()),
+            ("BERTH_MAIN", ms.clone()),
+            ("BERTH_CLAUDE_SESSION_ID", owner.to_string()),
+        ]
     };
     let call = |owner: &'static str, input: Value| {
         let pairs = env(owner);

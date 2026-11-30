@@ -371,6 +371,7 @@ pub fn spawn_detached(args: &[String], cwd: &str) -> Option<u32> {
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        stop_inheriting_std_handles();
     }
     #[cfg(unix)]
     {
@@ -378,6 +379,30 @@ pub fn spawn_detached(args: &[String], cwd: &str) -> Option<u32> {
         c.process_group(0);
     }
     c.spawn().ok().map(|ch| ch.id())
+}
+
+/// Windows passes every inheritable handle to a child process, whatever its own stdio is set
+/// to. A hook's stdout is the pipe Claude Code reads, so a background worker that inherited it
+/// would keep that pipe open, and Claude Code would wait for the worker to exit before the
+/// hook counted as finished. Marking this process's own std handles non-inheritable before the
+/// spawn lets the hook return at once. Unix closes those descriptors in the child already.
+#[cfg(windows)]
+fn stop_inheriting_std_handles() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE are -10, -11 and -12 as a DWORD.
+    for which in [(-10i32) as u32, (-11i32) as u32, (-12i32) as u32] {
+        unsafe {
+            let h = GetStdHandle(which);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ single-instance lock
