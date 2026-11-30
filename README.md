@@ -358,4 +358,4 @@ The suite builds throwaway repositories and drives the real binary. CI runs it o
 
 ## Licence
 
-MIT. See `LICENSE`.
+Apache License 2.0. See `LICENSE` and `NOTICE`. You can use, change and share onelane, including in commercial work, as long as you keep the licence and notice files with it.
