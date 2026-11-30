@@ -165,7 +165,7 @@ xattr -d com.apple.quarantine berth
 
 Windows may show a SmartScreen warning the first time. Choose "More info" and "Run anyway".
 
-Check the install with `berth version`. It prints `berth 0.1.0`.
+Check the install with `berth version`. It prints `berth 0.2.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -334,7 +334,7 @@ All of it sits under `.git/berth/` in the main checkout, so git never sees it as
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
 
-## Limits in version 0.1
+## Limits in version 0.2
 
 A branch with a merge commit bounces. Rebase it into a straight line first.
 
