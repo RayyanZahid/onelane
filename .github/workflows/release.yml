@@ -36,3 +36,18 @@ jobs:
           cp "target/release/${{ matrix.bin }}" "${{ matrix.asset }}"
           gh release create "$TAG" --title "$TAG" --generate-notes || true
           gh release upload "$TAG" "${{ matrix.asset }}" --clobber
+
+  checksums:
+    # Runs once every binary is uploaded, and hashes exactly the files on the release.
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Publish SHA256SUMS
+        run: |
+          mkdir dl && cd dl
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'berth-*'
+          sha256sum berth-* | tee SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --repo "${{ github.repository }}" --clobber

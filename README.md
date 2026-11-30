@@ -123,7 +123,9 @@ xattr -d com.apple.quarantine berth
 
 Windows may show a SmartScreen warning the first time. Choose "More info" and "Run anyway".
 
-Check the install with `berth version`. It prints `berth 0.2.0`.
+Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash berth-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
+
+Check the install with `berth version`. It prints `berth 0.2.1`.
 
 To build it yourself, install Rust and run this in the repository.
 
