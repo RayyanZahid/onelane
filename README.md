@@ -12,7 +12,29 @@ berth removes the sharing. Each session works in its own worktree on its own bra
 
 ## Install
 
-Download the binary for your system from the Releases page and put it on your `PATH` as `berth`.
+Download the binary for your system from the Releases page. Rename it to `berth`, or `berth.exe` on Windows, and put it in a folder on your `PATH`.
+
+| system | file |
+|---|---|
+| Windows | `berth-windows-x86_64.exe` |
+| macOS on Apple silicon | `berth-macos-arm64` |
+| Linux | `berth-linux-x86_64` |
+
+On macOS and Linux, make the file executable.
+
+```
+chmod +x berth
+```
+
+The binaries are unsigned. macOS may refuse the first run, and this command clears the block.
+
+```
+xattr -d com.apple.quarantine berth
+```
+
+Windows may show a SmartScreen warning the first time. Choose "More info" and "Run anyway".
+
+Check the install with `berth version`. It prints `berth 0.1.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
