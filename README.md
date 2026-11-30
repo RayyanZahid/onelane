@@ -16,128 +16,86 @@ berth has three moving parts. Each session gets a worktree, which is a second wo
 
 ### Where everything lives
 
-Sessions never touch trunk or the main checkout. They commit on their own branch and hand a pointer to the lander, which writes trunk and updates the files in the main checkout together.
+Sessions never write trunk. Each one commits on its own branch in its own worktree, and the Stop hook hands the lander a pointer to that branch. The lander is the only writer of trunk, so it is the one box drawn in color.
 
 ```mermaid
 flowchart LR
-    subgraph S["Claude Code sessions"]
-        direction TB
-        A["Session A"]
-        B["Session B"]
-    end
+    A["Session A"] -- "edits and commits" --> WA["Worktree A<br/>branch s/aaaa1111"]
+    B["Session B"] -- "edits and commits" --> WB["Worktree B<br/>branch s/bbbb2222"]
+    WA -- "Stop hook submits<br/>wip/aaaa1111/1" --> Q[("Queue<br/>.git/berth/entries")]
+    WB -- "Stop hook submits<br/>wip/bbbb2222/1" --> Q
+    Q -- "one at a time" --> L["Lander<br/>replays and gates"]
+    L -- "merge --ff-only" --> M["Main checkout<br/>on trunk"]
+    L -. "on failure" .-> BO["Bounce file<br/>shown to its session<br/>on the next prompt"]
 
-    subgraph W["Worktrees under the berth root"]
-        direction TB
-        WA["wt/aaaa1111<br/>branch s/aaaa1111<br/>author you+aaaa1111@..."]
-        WB["wt/bbbb2222<br/>branch s/bbbb2222<br/>author you+bbbb2222@..."]
-    end
-
-    subgraph G[".git/berth (shared state)"]
-        direction TB
-        Q[("entries/<br/>the queue")]
-        BO[("bounces/<br/>failed lands")]
-        LK{{"lander.lock<br/>one lander at a time"}}
-    end
-
-    L["Lander<br/>replay, gate, fast-forward"]
-    M["Main checkout<br/>on trunk"]
-
-    A -- "edits and commits" --> WA
-    B -- "edits and commits" --> WB
-    WA -- "Stop hook: wip/aaaa1111/1" --> Q
-    WB -- "Stop hook: wip/bbbb2222/1" --> Q
-    Q --> L
-    LK -. "held while draining" .- L
-    L -- "merge --ff-only" --> M
-    L -- "on failure" --> BO
-    BO -. "prompt hook shows it once" .-> A
+    classDef lander stroke:#7c3aed,stroke-width:3px
+    class L lander
 ```
 
 ### One session, start to finish
 
-This is the path of a single session, with the hook that runs at each step. The lander runs inside a background worker, so Claude never waits for a land.
+This is one session's path and the hook that acts at each step. The submit runs in a background worker, so a turn never waits for a land.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor You
-    participant Start as berth start
-    participant WT as Session worktree
     participant C as Claude Code
-    participant Hook as berth hooks
+    participant WT as Session worktree
+    participant H as berth hooks
     participant L as Lander
-    participant Main as Main checkout
+    participant M as Main checkout
 
-    You->>Start: berth start
-    Start->>WT: worktree add --no-track -b s/sid
-    Start->>WT: per-worktree identity, link .venv and node_modules
-    Start->>C: claude --session-id, cwd = worktree
-    C->>WT: edit files
-
-    C->>Hook: Stop (end of turn)
-    alt tree has uncommitted changes
-        Hook-->>C: block, with the commit rules
-        C->>WT: git add, git commit (one logical change each)
-        C->>Hook: Stop again
+    You->>WT: berth start creates worktree and branch s/sid
+    You->>C: berth start opens Claude in the worktree
+    C->>WT: edits files
+    C->>H: Stop, end of turn
+    opt tree has uncommitted changes
+        H-->>C: blocks, with the commit rules
+        C->>WT: commits, one logical change each
+        C->>H: Stop again
     end
-    Hook->>Hook: git cherry trunk HEAD finds unlanded commits
-    Hook->>WT: update-ref wip/sid/n
-    Hook-)L: background worker: lander submit
-    Hook-->>C: done, turn ends
-
-    L->>L: replay, run the gates
+    H-)L: submits wip/sid/n in the background
+    H-->>C: turn ends at once
     alt land succeeds
-        L->>Main: merge --ff-only, files and branch move together
+        L->>M: merge --ff-only moves branch and files together
     else land bounces
-        L->>L: write bounces/sid.json
+        L-->>H: writes bounces/sid.json
         You->>C: next prompt
-        C->>Hook: UserPromptSubmit
-        Hook-->>C: show the bounce and its fix, once
-        C->>WT: berth wt sync, resolve, commit
+        H-->>C: shows the bounce and its fix, once
+        C->>WT: berth wt sync, resolves, commits
     end
-
     You->>C: exit
-    C->>Hook: SessionEnd
-    Hook->>Hook: clean and fully landed?
-    Hook-)WT: background worker after 5 s
-    WT->>WT: keep ignored files, unlink junctions, remove worktree, delete branch
+    C->>H: SessionEnd
+    H->>WT: if fully landed, keeps ignored files and removes the worktree
 ```
 
 ### How the lander decides
 
-Every submission ends in one of two states. It lands, or it bounces with a reason. A deferred submission stays in the queue and tries again after a wait that doubles each time, starting at 2 seconds and capped at 5 minutes.
+Every submission ends landed or bounced. Green marks the landed end, red the bounces and amber the wait, where a submission stays queued and tries again.
 
 ```mermaid
 flowchart TD
-    IN(["Submission: wip/sid/n"]) --> GONE{"Commit still<br/>exists?"}
-    GONE -- no --> B1[["Bounce: ref_gone"]]
-    GONE -- yes --> ANC{"Already on<br/>trunk?"}
-    ANC -- yes --> OK
-    ANC -- no --> REPLAY["Replay each commit onto trunk<br/>with git merge-tree, no checkout"]
-    REPLAY --> CONF{"Textual<br/>conflict?"}
-    CONF -- yes --> B2[["Bounce: conflict<br/>lists the files"]]
-    CONF -- no --> GATES["Gates on the candidate<br/>1. no conflict markers<br/>2. no credentials in added lines<br/>3. every gate command exits 0"]
-    GATES --> GOK{"All pass?"}
-    GOK -- no --> B3[["Bounce: gate_failed"]]
-    GOK -- yes --> FF["git merge --ff-only<br/>in the main checkout"]
-    FF --> RES{"Result"}
-    RES -- "fast-forwarded" --> OK(["Landed<br/>delete wip ref, clear old bounce"])
-    RES -- "trunk moved meanwhile" --> CAS{"Third try?"}
-    CAS -- no --> REPLAY
-    CAS -- yes --> DEF
-    RES -- "uncommitted edits in main<br/>overlap the land" --> DEF["Defer: stay queued,<br/>wait 2 s, 4 s, 8 s ... 300 s"]
-    RES -- "main checkout off trunk<br/>or git busy" --> DEF
-    DEF --> MAX{"Sixth try?"}
-    MAX -- no --> IN
-    MAX -- yes --> B4[["Bounce: main_dirty_overlap,<br/>main_busy or trunk_kept_moving"]]
+    IN(["Submission wip/sid/n"]) --> R["Replay commits onto trunk<br/>git merge-tree, no checkout"]
+    R -- "textual conflict" --> BC[["Bounce: conflict"]]
+    R -- "clean" --> G["Gates<br/>no conflict markers<br/>no credentials added<br/>your gate commands pass"]
+    G -- "a gate fails" --> BG[["Bounce: gate_failed"]]
+    G -- "all pass" --> FF["git merge --ff-only<br/>in the main checkout"]
+    FF -- "fast-forwarded" --> OK(["Landed"])
+    FF -- "trunk moved meanwhile,<br/>up to 3 times" --> R
+    FF -- "main has overlapping edits,<br/>is off trunk or is busy" --> W["Wait and retry<br/>2, 4, 8, 16, 32 s"]
+    W -- "retry" --> R
+    W -- "sixth try fails" --> BM[["Bounce: main_dirty_overlap<br/>or main_not_on_trunk"]]
 
-    classDef bounce fill:#fde2e1,stroke:#c0392b,color:#5c1a14
-    classDef landed fill:#dff3e4,stroke:#2e8b57,color:#123d24
-    classDef defer fill:#fff4d6,stroke:#b8860b,color:#4d3800
-    class B1,B2,B3,B4 bounce
+    classDef landed stroke:#2e8b57,stroke-width:3px
+    classDef bounced stroke:#d0453a,stroke-width:3px
+    classDef waiting stroke:#c8920a,stroke-width:3px
     class OK landed
-    class DEF defer
+    class BC,BG,BM bounced
+    class W waiting
 ```
+
+A submission already on trunk lands at once, and one whose commit was deleted bounces with `ref_gone`.
 
 When several submissions wait at once and batching is on, the lander replays them as one group and gates once. If the group fails, it retries each submission alone, so a bad one bounces by itself.
 
