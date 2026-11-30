@@ -1,0 +1,411 @@
+//! Shared helpers: git calls, JSON files, paths, process checks, the single-instance lock.
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub type Res<T> = Result<T, String>;
+
+pub fn es<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+pub fn sleep(s: f64) {
+    std::thread::sleep(Duration::from_secs_f64(if s > 0.0 { s } else { 0.0 }));
+}
+
+pub fn envs(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+pub fn home() -> String {
+    envs(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|| ".".to_string())
+}
+
+// ------------------------------------------------------------------ paths
+
+pub fn pj(a: &str, b: &str) -> String {
+    Path::new(a).join(b).to_string_lossy().into_owned()
+}
+
+/// Native separators, no trailing separator. Does not touch the disk.
+pub fn norm(p: &str) -> String {
+    let mut s = if cfg!(windows) { p.replace('/', "\\") } else { p.to_string() };
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) && !s.ends_with(":\\") {
+        s.pop();
+    }
+    s
+}
+
+/// The real path when it exists (symlinks and Windows short names resolved), else `norm`.
+pub fn canon(p: &str) -> String {
+    match std::fs::canonicalize(p) {
+        Ok(c) => {
+            let s = c.to_string_lossy().into_owned();
+            norm(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        }
+        Err(_) => norm(p),
+    }
+}
+
+/// A key for comparing two paths that may be spelled differently.
+pub fn ckey(p: &str) -> String {
+    let n = canon(p);
+    if cfg!(windows) {
+        n.to_lowercase()
+    } else {
+        n
+    }
+}
+
+pub fn parent(p: &str) -> String {
+    Path::new(p).parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+pub fn basename(p: &str) -> String {
+    Path::new(p).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+pub fn list_dir_names(d: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(d) {
+        for e in rd.flatten() {
+            out.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn mtime(p: &str) -> Option<f64> {
+    let m = std::fs::metadata(p).ok()?.modified().ok()?;
+    m.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
+}
+
+pub fn head_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+pub fn tail_chars(s: &str, n: usize) -> String {
+    let total = s.chars().count();
+    s.chars().skip(total.saturating_sub(n)).collect()
+}
+
+// ------------------------------------------------------------------ git
+
+pub struct Out {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Out {
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
+    pub fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn text(&self) -> String {
+        self.raw().trim().to_string()
+    }
+    pub fn err(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).trim().to_string()
+    }
+    pub fn both(&self) -> String {
+        format!("{}{}", self.raw(), String::from_utf8_lossy(&self.stderr))
+    }
+}
+
+#[derive(Default)]
+pub struct G<'a> {
+    pub cwd: Option<&'a str>,
+    pub git_dir: Option<&'a str>,
+    pub env: Vec<(&'a str, String)>,
+    pub input: Option<&'a [u8]>,
+}
+
+/// Run git with every inherited GIT_* variable removed. berth runs from hooks, where
+/// GIT_DIR or GIT_INDEX_FILE may point at a session worktree and would make
+/// `git -C <main>` act on the wrong repository.
+pub fn git(args: &[&str], g: &G) -> Out {
+    let mut c = Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy().into_owned();
+        if ks.starts_with("GIT_") && ks != "GIT_EXEC_PATH" {
+            c.env_remove(&k);
+        }
+    }
+    if let Some(d) = g.git_dir {
+        c.arg("--git-dir").arg(d);
+    }
+    if let Some(d) = g.cwd {
+        c.arg("-C").arg(d);
+    }
+    c.args(args);
+    for (k, v) in &g.env {
+        c.env(k, v);
+    }
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.stdin(if g.input.is_some() { Stdio::piped() } else { Stdio::null() });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return Out { code: 127, stdout: Vec::new(), stderr: format!("git: {e}").into_bytes() },
+    };
+    if let Some(inp) = g.input {
+        if let Some(mut si) = child.stdin.take() {
+            let _ = si.write_all(inp);
+        }
+    }
+    match child.wait_with_output() {
+        Ok(o) => Out { code: o.status.code().unwrap_or(-1), stdout: o.stdout, stderr: o.stderr },
+        Err(e) => Out { code: 127, stdout: Vec::new(), stderr: format!("git: {e}").into_bytes() },
+    }
+}
+
+pub fn git_in(cwd: &str, args: &[&str]) -> Out {
+    git(args, &G { cwd: Some(cwd), ..Default::default() })
+}
+
+pub fn git_must(cwd: &str, args: &[&str]) -> Res<String> {
+    let o = git_in(cwd, args);
+    if o.ok() {
+        Ok(o.text())
+    } else {
+        Err(format!("git {} -> {}: {}", args.join(" "), o.code, o.err()))
+    }
+}
+
+// ------------------------------------------------------------------ JSON files
+
+pub fn read_json(path: &str) -> Option<Value> {
+    for i in 0..10 {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                    return Some(v);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {}
+        }
+        sleep(0.02 * (i + 1) as f64);
+    }
+    None
+}
+
+pub fn write_json_atomic(path: &str, v: &Value) -> Res<()> {
+    let dir = parent(path);
+    if !dir.is_empty() {
+        std::fs::create_dir_all(&dir).map_err(es)?;
+    }
+    let tmp = format!("{}.{}.{}.tmp", path, std::process::id(), now_ns());
+    let mut text = serde_json::to_string_pretty(v).map_err(es)?;
+    text.push('\n');
+    std::fs::write(&tmp, text).map_err(es)?;
+    for i in 0..20 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        sleep(0.02 * (i + 1) as f64); // Windows: a reader holds the target open
+    }
+    std::fs::rename(&tmp, path).map_err(es)
+}
+
+pub fn append_line(path: &str, line: &str) {
+    let dir = parent(path);
+    if !dir.is_empty() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+// ------------------------------------------------------------------ session ids
+
+pub fn sanitize_sid(sid: &str) -> Res<String> {
+    let mapped: String = sid
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '-' })
+        .collect();
+    let mut s = mapped.trim_matches(|c| c == '.' || c == '-').to_string();
+    if s.ends_with(".lock") {
+        s.truncate(s.len() - 5);
+    }
+    s = s.replace("..", ".");
+    if s.is_empty() {
+        return Err("empty session id".to_string());
+    }
+    Ok(s)
+}
+
+pub fn sid8(sid: &str) -> Res<String> {
+    let s = sanitize_sid(sid)?;
+    let short: String = s.chars().take(8).collect();
+    let t = short.trim_matches(|c| c == '.' || c == '-').to_string();
+    Ok(if t.is_empty() { s } else { t })
+}
+
+// ------------------------------------------------------------------ processes
+
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(h: *mut std::ffi::c_void, code: *mut u32) -> i32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if h.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(5); // access denied: it exists
+        }
+        let mut code: u32 = 0;
+        let got = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        got == 0 || code == 259 // STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let r = unsafe { kill(pid as i32, 0) };
+    if r == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM: it exists
+}
+
+/// Run a shell command with a time limit. Returns (exit code, stdout + stderr).
+pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i32, String) {
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.arg("/C").raw_arg(cmd);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut child = match c.spawn() {
+        Ok(x) => x,
+        Err(e) => return (127, e.to_string()),
+    };
+    let mut so = child.stdout.take();
+    let mut se = child.stderr.take();
+    let t1 = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = so.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = se.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let t0 = now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(-1),
+            Ok(None) => {
+                if now() - t0 > timeout_s {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                sleep(0.05);
+            }
+            Err(_) => break -1,
+        }
+    };
+    let mut out = t1.join().unwrap_or_default();
+    out.extend(t2.join().unwrap_or_default());
+    (code, String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Start this same binary again as a background process that outlives the caller.
+pub fn spawn_detached(args: &[String], cwd: &str) -> Option<u32> {
+    let exe = std::env::current_exe().ok()?;
+    let mut c = Command::new(exe);
+    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    c.spawn().ok().map(|ch| ch.id())
+}
+
+// ------------------------------------------------------------------ single-instance lock
+
+/// A non-blocking exclusive file lock, released when dropped or when the process exits.
+pub struct Lock {
+    f: std::fs::File,
+}
+
+impl Lock {
+    pub fn acquire(path: &str) -> Option<Lock> {
+        let dir = parent(path);
+        if !dir.is_empty() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
+        if f.try_lock().is_err() {
+            return None;
+        }
+        let _ = f.set_len(0);
+        let mut w = &f;
+        let _ = w.write_all(format!("{}\n", std::process::id()).as_bytes());
+        Some(Lock { f })
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.f.unlock();
+    }
+}

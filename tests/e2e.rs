@@ -1,0 +1,304 @@
+//! End-to-end tests. Each one builds a throwaway repository in the temp directory and
+//! drives the real `berth` binary through its command line.
+
+use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct Env {
+    dir: PathBuf,
+    main: PathBuf,
+    root: PathBuf,
+    kept: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(args);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            c.env_remove(&k);
+        }
+    }
+    let o = c.output().expect("git runs");
+    assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn setup(name: &str) -> Env {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("berth-{}-{}-{}-{}", name, std::process::id(), n, nanos % 1_000_000));
+    let main = dir.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.email", "dev@example.com"]);
+    git(&main, &["config", "user.name", "Dev"]);
+    git(&main, &["config", "core.autocrlf", "false"]);
+    git(&main, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(main.join(".gitignore"), ".venv\nout/\n").unwrap();
+    std::fs::write(main.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-q", "-m", "base"]);
+    let e = Env { root: dir.join("wt"), kept: dir.join("kept"), main, dir };
+    let (code, v) = berth(&e, &["init"]);
+    assert_eq!(code, 0, "init: {v}");
+    e
+}
+
+fn run(e: &Env, cwd: &Path, args: &[&str], extra: &[(&str, &str)], stdin: Option<&str>) -> (i32, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_berth"));
+    c.args(args).current_dir(cwd);
+    for k in ["BERTH", "BERTH_MAIN", "BERTH_SESSION_WT", "BERTH_SESSION_ID", "BERTH_CLAUDE_SESSION_ID", "BERTH_TRUNK", "BERTH_GATE_CMD"] {
+        c.env_remove(k);
+    }
+    c.env("BERTH_ROOT", &e.root).env("BERTH_KEPT", &e.kept);
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("berth runs");
+    if let Some(mut si) = child.stdin.take() {
+        if let Some(text) = stdin {
+            let _ = si.write_all(text.as_bytes());
+        }
+    }
+    let o = child.wait_with_output().unwrap();
+    (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+fn berth(e: &Env, args: &[&str]) -> (i32, Value) {
+    let (code, out) = run(e, &e.main, args, &[], None);
+    let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("null");
+    let v: Value = serde_json::from_str(last).unwrap_or_else(|_| panic!("not JSON from {args:?}: {out}"));
+    (code, v)
+}
+
+/// Create a session worktree. Returns (sid, path).
+fn session(e: &Env, id: &str) -> (String, PathBuf) {
+    let (code, v) = berth(e, &["wt", "create", "--session", id]);
+    assert_eq!(code, 0, "create: {v}");
+    (v["sid"].as_str().unwrap().to_string(), PathBuf::from(v["path"].as_str().unwrap()))
+}
+
+fn commit(path: &Path, file: &str, text: &str, msg: &str) {
+    std::fs::write(path.join(file), text).unwrap();
+    git(path, &["add", "-A"]);
+    git(path, &["commit", "-q", "-m", msg]);
+}
+
+fn submit(e: &Env, sid: &str, more: &[&str]) -> (i32, Value) {
+    let branch = format!("s/{sid}");
+    let mut args = vec!["lander", "submit", "--session", sid, "--ref", &branch, "--wait", "--timeout", "60"];
+    args.extend_from_slice(more);
+    berth(e, &args)
+}
+
+#[test]
+fn a_clean_commit_lands_and_the_worktree_is_removed() {
+    let e = setup("land");
+    let (sid, path) = session(&e, "aaaa1111-2222-3333");
+    assert_eq!(sid, "aaaa1111");
+    assert_eq!(git(&path, &["config", "user.email"]), "dev+aaaa1111@example.com");
+    commit(&path, "b.txt", "hello\n", "add b");
+
+    let (code, v) = submit(&e, &sid, &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["state"], "landed", "{v}");
+    assert!(e.main.join("b.txt").is_file(), "the main working tree moved with the branch");
+
+    let (code, v) = berth(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["branch_deleted"], true, "{v}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_second_session_is_replayed_onto_moved_trunk() {
+    let e = setup("replay");
+    let (s1, p1) = session(&e, "bbbb0001");
+    let (s2, p2) = session(&e, "bbbb0002");
+    commit(&p1, "b.txt", "from one\n", "add b");
+    commit(&p2, "c.txt", "from two\n", "add c");
+
+    let (_, v1) = submit(&e, &s1, &[]);
+    assert_eq!(v1["state"], "landed", "{v1}");
+    let (_, v2) = submit(&e, &s2, &[]);
+    assert_eq!(v2["state"], "landed", "{v2}");
+    assert_ne!(v2["sha"], v2["head"], "a replayed land makes a new commit");
+    assert!(e.main.join("b.txt").is_file() && e.main.join("c.txt").is_file());
+    assert_eq!(git(&e.main, &["log", "-1", "--format=%ae"]), "dev+bbbb0002@example.com");
+    assert_eq!(git(&e.main, &["log", "-1", "--format=%cn"]), "berth-lander");
+
+    // The branch is not an ancestor of trunk, yet every patch is on trunk: removal is allowed.
+    let (code, v) = berth(&e, &["wt", "remove", "--session", &s2]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!p2.exists());
+}
+
+#[test]
+fn a_conflict_bounces_and_keeps_the_work() {
+    let e = setup("conflict");
+    let (s1, p1) = session(&e, "cccc0001");
+    let (s2, p2) = session(&e, "cccc0002");
+    commit(&p1, "a.txt", "ONE from first\ntwo\nthree\n", "edit a");
+    commit(&p2, "a.txt", "ONE from second\ntwo\nthree\n", "edit a differently");
+
+    let (_, v1) = submit(&e, &s1, &[]);
+    assert_eq!(v1["state"], "landed", "{v1}");
+    let (code, v2) = submit(&e, &s2, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(v2["state"], "bounced", "{v2}");
+    assert_eq!(v2["reason"], "conflict", "{v2}");
+    assert!(v2["files"].as_array().unwrap().iter().any(|f| f == "a.txt"), "{v2}");
+    assert!(Path::new(v2["bounce_file"].as_str().unwrap()).is_file());
+
+    let (code, v) = berth(&e, &["wt", "remove", "--session", &s2]);
+    assert_eq!(code, 1);
+    assert!(v["reason"].as_str().unwrap().starts_with("unlanded"), "{v}");
+    assert!(p2.exists());
+}
+
+#[test]
+fn a_dirty_main_checkout_defers_then_bounces() {
+    let e = setup("dirty");
+    let (s1, p1) = session(&e, "dddd0001");
+    commit(&p1, "a.txt", "one\ntwo\nthree\nfour\n", "append to a");
+    std::fs::write(e.main.join("a.txt"), "someone is editing this in main\n").unwrap();
+
+    let (code, v) = submit(&e, &s1, &["--max-tries", "1"]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["reason"], "main_dirty_overlap", "{v}");
+    let on_disk = std::fs::read_to_string(e.main.join("a.txt")).unwrap();
+    assert_eq!(on_disk, "someone is editing this in main\n", "the uncommitted edit in main is untouched");
+}
+
+#[test]
+fn removal_spares_link_targets_and_keeps_ignored_files() {
+    let e = setup("links");
+    std::fs::create_dir_all(e.main.join(".venv")).unwrap();
+    std::fs::write(e.main.join(".venv").join("keep.txt"), "shared\n").unwrap();
+
+    let (sid, path) = session(&e, "eeee0001");
+    assert!(path.join(".venv").join("keep.txt").is_file(), "the worktree sees main's .venv through a link");
+    std::fs::create_dir_all(path.join("out")).unwrap();
+    std::fs::write(path.join("out").join("report.txt"), "made by the session\n").unwrap();
+
+    let (code, v) = berth(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!path.exists());
+    assert!(e.main.join(".venv").join("keep.txt").is_file(), "the link's target survived");
+    assert!(e.kept.join(&sid).join("out").join("report.txt").is_file(), "the ignored file was kept: {v}");
+}
+
+#[test]
+fn a_dirty_worktree_is_not_removed() {
+    let e = setup("dirtywt");
+    let (sid, path) = session(&e, "ffff0001");
+    std::fs::write(path.join("scratch.txt"), "not committed\n").unwrap();
+    let (code, v) = berth(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 1);
+    assert!(v["reason"].as_str().unwrap().starts_with("dirty"), "{v}");
+    assert!(path.join("scratch.txt").is_file());
+}
+
+#[test]
+fn the_secret_gate_bounces_a_credential() {
+    let e = setup("secret");
+    let (sid, path) = session(&e, "abab0001");
+    let key = format!("aws_key = \"{}{}\"\n", "AKIA", "ABCDEFGHIJKLMNOP");
+    commit(&path, "settings.txt", &key, "add settings");
+    let (code, v) = submit(&e, &sid, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(v["reason"], "gate_failed", "{v}");
+    assert!(!e.main.join("settings.txt").exists());
+}
+
+#[test]
+fn a_gate_command_can_refuse_a_land() {
+    let e = setup("gate");
+    let (sid, path) = session(&e, "acac0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+    let (code, v) = submit(&e, &sid, &["--gate-cmd", "exit 3"]);
+    assert_eq!(code, 1);
+    assert_eq!(v["reason"], "gate_failed", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("exit 3"), "{v}");
+}
+
+#[test]
+fn stop_holds_the_queue_and_resume_releases_it() {
+    let e = setup("stop");
+    let (sid, path) = session(&e, "adad0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+    berth(&e, &["lander", "stop"]);
+    let branch = format!("s/{sid}");
+    let (_, v) = berth(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
+    assert_eq!(v["state"], "queued", "{v}");
+    assert!(!e.main.join("b.txt").exists());
+
+    berth(&e, &["lander", "resume"]);
+    let (code, out) = run(&e, &e.main, &["lander", "run", "--once"], &[], None);
+    assert_eq!(code, 0, "{out}");
+    assert!(e.main.join("b.txt").is_file());
+    let (_, st) = berth(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(st[0]["state"], "landed", "{st}");
+}
+
+#[test]
+fn sync_rebases_a_session_onto_trunk() {
+    let e = setup("sync");
+    let (s1, p1) = session(&e, "aeae0001");
+    let (_s2, p2) = session(&e, "aeae0002");
+    commit(&p1, "b.txt", "from one\n", "add b");
+    submit(&e, &s1, &[]);
+    commit(&p2, "c.txt", "from two\n", "add c");
+    let p2s = p2.to_string_lossy().to_string();
+    let (code, v) = berth(&e, &["wt", "sync", "--path", &p2s]);
+    assert_eq!(code, 0, "{v}");
+    assert!(p2.join("b.txt").is_file(), "the session now has trunk's file");
+}
+
+#[test]
+fn the_stop_hook_blocks_dirty_and_submits_clean() {
+    let e = setup("hook");
+    let (_sid, path) = session(&e, "afaf0001");
+    let ps = path.to_string_lossy().to_string();
+    let ms = e.main.to_string_lossy().to_string();
+    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let input = serde_json::json!({"cwd": ps}).to_string();
+
+    std::fs::write(path.join("h.txt"), "from the hook test\n").unwrap();
+    let (code, out) = run(&e, &path, &["hook", "stop"], &env, Some(&input));
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    assert_eq!(v["decision"], "block", "{v}");
+
+    // Outside a berth session the hook stays silent.
+    let (code, out) = run(&e, &path, &["hook", "stop"], &[], Some(&input));
+    assert_eq!(code, 0);
+    assert!(out.trim().is_empty(), "{out}");
+
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "add h"]);
+    let (code, out) = run(&e, &path, &["hook", "stop"], &env, Some(&input));
+    assert_eq!(code, 0);
+    assert!(out.trim().is_empty(), "a clean tree is not blocked: {out}");
+
+    // The submit runs in a background worker.
+    let t0 = Instant::now();
+    while !e.main.join("h.txt").is_file() && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(e.main.join("h.txt").is_file(), "the background worker landed the commit");
+}

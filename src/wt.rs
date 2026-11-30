@@ -1,0 +1,674 @@
+//! One git worktree per Claude Code session.
+//!
+//! Hazards this encodes, each one measured on a busy repository:
+//!   * `worktree add -b` from a remote-tracking base writes branch.<b>.remote/merge into
+//!     the shared .git/config, and parallel creates tear it. We always pass --no-track.
+//!   * identity and fsmonitor are set per worktree (`git config --worktree`), never in the
+//!     shared config. We refuse when extensions.worktreeConfig is off.
+//!   * `git worktree remove` follows directory junctions and empties the real target
+//!     (node_modules, .venv). remove unlinks every junction and symlink first.
+//!   * parallel fetches race on the shared remote-tracking ref. sync uses
+//!     `fetch --refmap=` and FETCH_HEAD, which is per worktree.
+
+use crate::config::Cfg;
+use crate::keep;
+use crate::lander::Lander;
+use crate::util::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+
+const WALK_SKIP: [&str; 9] =
+    [".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", "target", ".claude"];
+const ACTIVE_HOURS: f64 = 6.0;
+const REPORT_EVERY_S: f64 = 7.0 * 24.0 * 3600.0;
+
+// ------------------------------------------------------------------ links
+
+/// True for a symlink or a junction (any reparse point).
+pub fn is_link(path: &str) -> bool {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if m.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+    }
+    false
+}
+
+/// Every directory junction or symlink under `top`, without ever descending into one.
+pub fn find_dir_links(top: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let mut stack = vec![top.to_string()];
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        for ent in rd.flatten() {
+            let full = ent.path().to_string_lossy().into_owned();
+            if is_link(&full) {
+                if Path::new(&full).is_dir() || cfg!(windows) {
+                    hits.push(full);
+                }
+                continue;
+            }
+            let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir && ent.file_name().to_string_lossy() != ".git" {
+                stack.push(full);
+            }
+        }
+    }
+    hits
+}
+
+/// Remove the link itself, never its target's contents.
+pub fn unlink_dir_link(path: &str) -> Res<()> {
+    let r = if cfg!(windows) && Path::new(path).is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
+    if std::fs::symlink_metadata(path).is_ok() {
+        // A dangling junction is not a directory to is_dir; try the other call before giving up.
+        let _ = std::fs::remove_dir(path);
+        let _ = std::fs::remove_file(path);
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(format!("could not unlink {path}: {:?}", r.err()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn link_dir(src: &str, dst: &str) -> Res<()> {
+    let dst_n = norm(dst);
+    let src_n = norm(src);
+    let o = std::process::Command::new("cmd").args(["/c", "mklink", "/J", dst_n.as_str(), src_n.as_str()]).output().map_err(es)?;
+    if !o.status.success() {
+        return Err(format!("mklink /J {dst}: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn link_dir(src: &str, dst: &str) -> Res<()> {
+    std::os::unix::fs::symlink(src, dst).map_err(es)
+}
+
+pub fn make_dir_link(src: &str, dst: &str) -> Res<()> {
+    std::fs::create_dir_all(parent(dst)).map_err(es)?;
+    link_dir(src, dst)
+}
+
+fn walk_node_modules(c: &Cfg, dir: &str, rel: &str, depth: usize, sparse: bool, out: &mut Vec<String>) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let full = ent.path().to_string_lossy().into_owned();
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        if name == "node_modules" {
+            out.push(child_rel);
+            continue;
+        }
+        if WALK_SKIP.contains(&name.as_str()) || depth >= 6 || is_link(&full) {
+            continue;
+        }
+        if sparse && rel.is_empty() && c.sparse_exclude.iter().any(|x| x == &name) {
+            continue;
+        }
+        walk_node_modules(c, &full, &child_rel, depth + 1, sparse, out);
+    }
+}
+
+/// Relative paths of the node_modules directories in the main checkout.
+pub fn find_node_modules(c: &Cfg, sparse: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_node_modules(c, &c.main, "", 0, sparse, &mut out);
+    out
+}
+
+// ------------------------------------------------------------------ metadata
+
+pub struct Reg {
+    pub path: String,
+    pub branch: Option<String>,
+}
+
+pub fn meta_dir(c: &Cfg) -> String {
+    pj(&c.state_dir(), "worktrees")
+}
+
+/// Registered worktrees, keyed by `ckey(path)`, from `git worktree list --porcelain`.
+pub fn registered(repo: &str) -> Res<HashMap<String, Reg>> {
+    let text = git_must(repo, &["worktree", "list", "--porcelain"])?;
+    let mut out: HashMap<String, Reg> = HashMap::new();
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            let k = ckey(p);
+            out.insert(k.clone(), Reg { path: norm(p), branch: None });
+            cur = Some(k);
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
+                r.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn ext_on(repo: &str) -> bool {
+    git_in(repo, &["config", "--get", "extensions.worktreeConfig"]).text().to_lowercase() == "true"
+}
+
+fn ensure_ext(c: &Cfg) -> Res<()> {
+    if ext_on(&c.main) {
+        return Ok(());
+    }
+    Err("extensions.worktreeConfig is off: run `berth init` once in this repository. \
+         berth refuses to write a session identity into the shared git config."
+        .to_string())
+}
+
+/// Turn on per-worktree config. Run once per repository.
+pub fn init(c: &Cfg) -> Res<Value> {
+    if !ext_on(&c.main) {
+        git_must(&c.main, &["config", "extensions.worktreeConfig", "true"])?;
+    }
+    std::fs::create_dir_all(c.state_dir()).map_err(es)?;
+    Ok(json!({"ok": true, "main": c.main, "trunk": c.trunk, "root": c.root, "state": c.state_dir(),
+              "identity": c.email("<sid>")}))
+}
+
+// ------------------------------------------------------------------ create
+
+pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Option<u32>, claude_sid: Option<&str>, links: bool) -> Res<Value> {
+    ensure_ext(c)?;
+    let sid = sid8(session)?;
+    std::fs::create_dir_all(&c.root).map_err(|e| format!("cannot create the worktree root {}: {e}", c.root))?;
+    let root = canon(&c.root);
+    let path = pj(&root, &sid);
+    let branch = format!("s/{sid}");
+    let mpath = pj(&meta_dir(c), &format!("{sid}.json"));
+    let reg = registered(&c.main)?;
+
+    if let Some(info) = reg.get(&ckey(&path)) {
+        let mut meta = read_json(&mpath).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+        let b = info.branch.clone().unwrap_or_else(|| branch.clone());
+        meta["sid"] = json!(sid);
+        meta["path"] = json!(path);
+        meta["branch"] = json!(b);
+        meta["last_open"] = json!(now());
+        if let Some(p) = pid {
+            meta["pid"] = json!(p);
+        }
+        if let Some(x) = claude_sid {
+            meta["claude_session_id"] = json!(x);
+        }
+        write_json_atomic(&mpath, &meta)?;
+        return Ok(json!({"ok": true, "reused": true, "sid": sid, "path": path, "branch": b, "sparse": meta["sparse"]}));
+    }
+
+    let occupied = std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false);
+    if occupied {
+        return Err(format!("{path} exists and is not a registered worktree"));
+    }
+    let base = base.unwrap_or(&c.trunk);
+    if git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok() {
+        git_must(&c.main, &["worktree", "add", "-q", "--no-checkout", &path, &branch])?;
+    } else {
+        // --no-track: never write branch.<b>.remote/merge into the shared .git/config.
+        git_must(&c.main, &["worktree", "add", "-q", "--no-checkout", "--no-track", "-b", &branch, &path, base])?;
+    }
+    // Per-worktree config before anything reads the tree, so no fsmonitor daemon starts here.
+    git_must(&path, &["config", "--worktree", "user.email", &c.email(&sid)])?;
+    git_must(&path, &["config", "--worktree", "user.name", &c.name(&sid)])?;
+    git_must(&path, &["config", "--worktree", "core.fsmonitor", "false"])?;
+    git_must(&path, &["config", "--worktree", "core.longpaths", "true"])?;
+
+    let sparse = !full && !c.sparse_exclude.is_empty();
+    if sparse {
+        let listed = git_must(&path, &["ls-tree", "-d", "--name-only", "HEAD"])?;
+        let tops: Vec<&str> = listed.lines().filter(|d| !d.is_empty() && !c.sparse_exclude.iter().any(|x| x == d)).collect();
+        git_must(&path, &["sparse-checkout", "init", "--cone"])?;
+        if !tops.is_empty() {
+            let mut a = vec!["sparse-checkout", "set", "--cone", "--"];
+            a.extend(tops.iter().copied());
+            git_must(&path, &a)?;
+        }
+    }
+    git_must(&path, &["reset", "-q", "--hard", "HEAD"])?; // fill the index and the tree
+
+    let mut made: Vec<String> = Vec::new();
+    if links {
+        let mut rels: Vec<String> = c.dir_links.clone();
+        if c.link_node_modules {
+            rels.extend(find_node_modules(c, sparse));
+        }
+        for rel in rels {
+            let src = pj(&c.main, &rel);
+            let dst = pj(&path, &rel);
+            let dst_parent_ok = Path::new(&parent(&dst)).is_dir();
+            if !Path::new(&src).is_dir() || std::fs::symlink_metadata(&dst).is_ok() || !dst_parent_ok {
+                continue;
+            }
+            make_dir_link(&src, &dst)?;
+            made.push(rel);
+        }
+        for rel in &c.file_links {
+            let src = pj(&c.main, rel);
+            let dst = pj(&path, rel);
+            // A hard link fails across volumes. The session then reads the file from $BERTH_MAIN.
+            if Path::new(&src).is_file() && std::fs::symlink_metadata(&dst).is_err() && std::fs::hard_link(&src, &dst).is_ok() {
+                made.push(rel.clone());
+            }
+        }
+    }
+    let meta = json!({"sid": sid, "path": path, "branch": branch, "base": base, "sparse": sparse, "pid": pid,
+                      "claude_session_id": claude_sid, "created": now(), "links": made});
+    write_json_atomic(&mpath, &meta)?;
+    Ok(json!({"ok": true, "reused": false, "sid": sid, "path": path, "branch": branch, "sparse": sparse, "links": made}))
+}
+
+// ------------------------------------------------------------------ status
+
+/// True when every commit on the branch is on trunk: an ancestor (a fast-forward land), or
+/// every commit patch-equivalent to one on trunk, which is what a replayed land leaves.
+pub fn branch_landed(c: &Cfg, branch: &str) -> bool {
+    let b = format!("refs/heads/{branch}");
+    let t = c.trunk_ref();
+    if git_in(&c.main, &["merge-base", "--is-ancestor", &b, &t]).ok() {
+        return true;
+    }
+    let p = git_in(&c.main, &["cherry", &t, &b]);
+    p.ok() && !p.raw().lines().any(|l| l.starts_with('+'))
+}
+
+fn branch_exists(c: &Cfg, branch: &str) -> bool {
+    git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok()
+}
+
+struct St {
+    exists: bool,
+    dirty: Option<bool>,
+    landed: Option<bool>,
+}
+
+fn status(c: &Cfg, path: &str, branch: Option<&str>) -> St {
+    let exists = Path::new(path).is_dir();
+    let mut dirty = None;
+    if exists {
+        let p = git_in(path, &["status", "--porcelain", "--ignore-submodules"]);
+        if p.ok() {
+            dirty = Some(!p.text().is_empty());
+        }
+    }
+    let landed = match branch {
+        Some(b) if branch_exists(c, b) => Some(branch_landed(c, b)),
+        _ => None,
+    };
+    St { exists, dirty, landed }
+}
+
+// ------------------------------------------------------------------ remove
+
+pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, force_branch: bool) -> Res<Value> {
+    let sid = match (session, path) {
+        (Some(x), _) => sid8(x)?,
+        (None, Some(p)) => basename(&norm(p)),
+        _ => return Err("remove needs --session or --path".to_string()),
+    };
+    let mpath = pj(&meta_dir(c), &format!("{sid}.json"));
+    let meta = read_json(&mpath).unwrap_or_else(|| json!({}));
+    let path = norm(
+        &path
+            .map(|p| p.to_string())
+            .or_else(|| meta["path"].as_str().map(|p| p.to_string()))
+            .unwrap_or_else(|| pj(&canon(&c.root), &sid)),
+    );
+    if ckey(&path) == ckey(&c.main) {
+        return Err("refusing to remove the main checkout".to_string());
+    }
+    let reg = registered(&c.main)?;
+    let info = reg.get(&ckey(&path));
+    let branch = info
+        .and_then(|i| i.branch.clone())
+        .or_else(|| meta["branch"].as_str().map(|b| b.to_string()))
+        .unwrap_or_else(|| format!("s/{sid}"));
+    let st = status(c, &path, Some(&branch));
+    if !force {
+        if st.dirty == Some(true) {
+            return Ok(json!({"ok": false, "sid": sid, "path": path,
+                             "reason": "dirty: uncommitted changes in the worktree (commit and submit, or --force)"}));
+        }
+        if st.landed == Some(false) {
+            return Ok(json!({"ok": false, "sid": sid, "path": path,
+                             "reason": format!("unlanded: {branch} is not contained in {} (submit it, or --force)", c.trunk)}));
+        }
+    }
+
+    // Keep what the session made before anything is deleted.
+    let is_dir = Path::new(&path).is_dir();
+    let wt_root = parent(&path);
+    let mut kept: Option<Value> = None;
+    let mut recorded = false;
+    if is_dir && envs("BERTH_NO_KEEP").as_deref() != Some("1") {
+        match keep::keep_ignored(&path, &sid, &wt_root) {
+            Ok(k) => kept = Some(k),
+            Err(e) => {
+                return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("keep failed, nothing deleted: {e}")}));
+            }
+        }
+        // The record is a finding aid. Never block a removal on it.
+        recorded = keep::record(c, &sid, &path, Some(&branch), kept.as_ref(), meta["claude_session_id"].as_str()).is_ok();
+        let _ = keep::prune_kept(&wt_root, 30.0);
+    }
+
+    let mut unlinked: Vec<String> = Vec::new();
+    if is_dir {
+        for link in find_dir_links(&path) {
+            unlink_dir_link(&link)?;
+            let rel = Path::new(&link).strip_prefix(&path).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(link.clone());
+            unlinked.push(rel);
+        }
+    }
+    if info.is_some() {
+        let p = git_in(&c.main, &["worktree", "remove", "--force", &path]);
+        if !p.ok() && Path::new(&path).is_dir() {
+            // Windows can leave a directory behind when a file is held open. Every link is gone, so this is safe.
+            if !find_dir_links(&path).is_empty() {
+                return Err("a link reappeared under the worktree; not deleting".to_string());
+            }
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    } else if is_dir && find_dir_links(&path).is_empty() {
+        let _ = std::fs::remove_dir_all(&path);
+    }
+    let _ = git_in(&c.main, &["worktree", "prune"]);
+
+    let mut branch_deleted = false;
+    let mut branch_kept: Option<String> = None;
+    if branch_exists(c, &branch) {
+        if branch_landed(c, &branch) || force_branch {
+            branch_deleted = git_in(&c.main, &["branch", "-D", &branch]).ok();
+        } else {
+            branch_kept = Some(format!("{branch} is not contained in {} (unlanded work kept)", c.trunk));
+        }
+    }
+    let _ = std::fs::remove_file(&mpath);
+
+    let mut res = json!({"ok": true, "sid": sid, "path": path, "branch": branch, "unlinked": unlinked, "branch_deleted": branch_deleted});
+    if let Some(k) = &kept {
+        if k["kept"].as_u64().unwrap_or(0) > 0 {
+            res["kept"] = json!({"dir": k["dir"], "files": k["kept"], "bytes": k["bytes"]});
+        }
+    }
+    if recorded {
+        res["recorded"] = json!(true);
+    }
+    if let Some(b) = branch_kept {
+        res["branch_kept"] = json!(b);
+    }
+    Ok(res)
+}
+
+// ------------------------------------------------------------------ list
+
+/// The newest write a live session leaves behind: its transcript, or a commit in its HEAD log.
+///
+/// The launcher pid is not enough. A session that switches to another session's worktree with
+/// /resume keeps working there while that worktree's recorded launcher is long dead. The index
+/// is never used: our own `git status` rewrites it, so it always looks fresh.
+fn last_activity(path: &str) -> Option<f64> {
+    let mut stamps: Vec<f64> = Vec::new();
+    let tdir = keep::transcript_dir(path);
+    for n in list_dir_names(&tdir) {
+        if n.ends_with(".jsonl") {
+            if let Some(t) = mtime(&pj(&tdir, &n)) {
+                stamps.push(t);
+            }
+        }
+    }
+    let gd = git_in(path, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    if gd.ok() {
+        if let Some(t) = mtime(&pj(&pj(&gd.text(), "logs"), "HEAD")) {
+            stamps.push(t);
+        }
+    }
+    stamps.into_iter().fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))))
+}
+
+fn row(c: &Cfg, path: &str, branch: Option<&str>, meta: Option<&Value>, is_registered: bool) -> Value {
+    let empty = json!({});
+    let meta = meta.unwrap_or(&empty);
+    let path = norm(path);
+    let st = status(c, &path, branch);
+    let pid = meta["pid"].as_u64();
+    let mut alive: Option<bool> = pid.map(|p| pid_alive(p as u32));
+    let last = if st.exists { last_activity(&path) } else { None };
+    let window_h = envs("BERTH_ACTIVE_HOURS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(ACTIVE_HOURS);
+    if alive != Some(true) {
+        if let Some(l) = last {
+            if now() - l < window_h * 3600.0 {
+                alive = Some(true); // active within the window: live, whatever the launcher pid says
+            }
+        }
+    }
+    let sid = meta["sid"].as_str().map(|x| x.to_string()).unwrap_or_else(|| basename(&path));
+    json!({
+        "sid": sid, "path": path, "branch": branch, "pid": pid, "alive": alive, "last_activity": last,
+        "created": meta["created"], "last_open": meta["last_open"], "registered": is_registered,
+        "exists": st.exists, "dirty": st.dirty, "landed": st.landed,
+    })
+}
+
+pub fn list_wt(c: &Cfg) -> Res<Vec<Value>> {
+    let md = meta_dir(c);
+    let mut metas: HashMap<String, Value> = HashMap::new();
+    for nm in list_dir_names(&md) {
+        if nm.ends_with(".json") {
+            if let Some(m) = read_json(&pj(&md, &nm)) {
+                if let Some(p) = m["path"].as_str() {
+                    metas.insert(ckey(p), m.clone());
+                }
+            }
+        }
+    }
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    let root_k = format!("{}{}", ckey(&c.root), sep);
+    let main_k = ckey(&c.main);
+    let mut rows = Vec::new();
+    let reg = registered(&c.main)?;
+    let mut keys: Vec<&String> = reg.keys().collect();
+    keys.sort();
+    for k in keys {
+        if *k == main_k {
+            continue;
+        }
+        let info = &reg[k];
+        let m = metas.remove(k);
+        if m.is_none() && !k.starts_with(&root_k) {
+            continue; // not a session worktree (a subagent's isolated checkout, say): leave it alone
+        }
+        rows.push(row(c, &info.path, info.branch.as_deref(), m.as_ref(), true));
+    }
+    let mut left: Vec<(String, Value)> = metas.into_iter().collect();
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, m) in left {
+        // metadata with no registered worktree: a crashed create, or a manual delete
+        let p = m["path"].as_str().unwrap_or("").to_string();
+        rows.push(row(c, &p, m["branch"].as_str(), Some(&m), false));
+    }
+    Ok(rows)
+}
+
+// ------------------------------------------------------------------ sync and sweep
+
+/// Rebase the session worktree onto current trunk without touching shared refs.
+pub fn sync(c: &Cfg, path: &str) -> Value {
+    let fetch = git_in(path, &["fetch", "-q", "--refmap=", &c.common, &c.trunk]);
+    if !fetch.ok() {
+        return json!({"ok": false, "step": "fetch", "detail": fetch.err()});
+    }
+    let r = git_in(path, &["rebase", "-q", "FETCH_HEAD"]);
+    if !r.ok() {
+        return json!({"ok": false, "step": "rebase", "detail": r.both().trim(),
+                      "hint": "resolve, then `git rebase --continue` (or `git rebase --abort`)"});
+    }
+    json!({"ok": true, "head": git_in(path, &["rev-parse", "HEAD"]).text()})
+}
+
+/// Land a dead session's committed branch, the way its next Stop would have.
+///
+/// A bounce at this head is not resubmitted as it is. Trunk usually moved since, so the branch
+/// is rebased first. Only a rebase that truly conflicts is left for a person.
+fn submit_orphan(c: &Cfg, sid: &str, path: &str, branch: Option<&str>) -> Value {
+    let own = format!("s/{sid}");
+    if let Some(b) = branch {
+        if b != own {
+            // A worktree on some other branch has no session branch to land. Only a person
+            // can say where that work belongs.
+            return json!({"state": "foreign_branch", "needs_human": true,
+                          "reason": format!("worktree is on {b}, not {own}; nothing to land automatically")});
+        }
+    }
+    let l = Lander::new(c);
+    let head = git_in(&c.main, &["rev-parse", &format!("refs/heads/{own}")]).text();
+    let bounced_here = l.entries(Some(sid)).iter().any(|e| crate::lander::s(e, "head") == head && crate::lander::s(e, "state") == "bounced");
+    if bounced_here {
+        if !Path::new(path).is_dir() {
+            return json!({"state": "bounced", "needs_human": true, "reason": "no worktree to rebase in"});
+        }
+        let sres = sync(c, path);
+        if sres["ok"].as_bool() != Some(true) {
+            let _ = git_in(path, &["rebase", "--abort"]);
+            return json!({"state": "bounced", "needs_human": true,
+                          "reason": format!("rebase onto trunk conflicts ({})", sres["step"].as_str().unwrap_or("?"))});
+        }
+        if sres["head"].as_str() == Some(head.as_str()) {
+            return json!({"state": "bounced", "needs_human": true, "reason": "still bounces with trunk unchanged"});
+        }
+    }
+    let res = l.submit(sid, Some(&own), None, false, 300.0, 3.0);
+    let mut out = json!({"ok": res["ok"], "state": res["state"], "entry_id": res["entry_id"], "reason": res["reason"]});
+    if res["state"].as_str() == Some("bounced") {
+        // A dirty main checkout clears on its own. Everything else needs a person.
+        out["needs_human"] = json!(res["reason"].as_str() != Some("main_dirty_overlap"));
+    }
+    out
+}
+
+/// The stuck sessions a person has not been told about: never reported, or last reported
+/// more than a week ago. A session that stops being stuck is forgotten.
+fn report_due(root: &str, stuck: &[String], t: f64, write: bool) -> Vec<String> {
+    let path = pj(root, ".sweep_reported.json");
+    let seen = read_json(&path).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    let due: Vec<String> = stuck.iter().filter(|x| t - seen[x.as_str()].as_f64().unwrap_or(0.0) > REPORT_EVERY_S).cloned().collect();
+    if write {
+        let mut keepm = serde_json::Map::new();
+        for x in stuck {
+            if due.contains(x) {
+                keepm.insert(x.clone(), json!(t));
+            } else if let Some(v) = seen.get(x.as_str()) {
+                keepm.insert(x.clone(), v.clone());
+            }
+        }
+        if !keepm.is_empty() || Path::new(&path).exists() {
+            let _ = write_json_atomic(&path, &Value::Object(keepm));
+        }
+    }
+    due
+}
+
+/// Remove worktrees whose session is gone and whose branch has landed. Report the rest.
+pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> Res<Value> {
+    let mut removed: Vec<Value> = Vec::new();
+    let mut kept: Vec<Value> = Vec::new();
+    let t = now();
+    for mut r in list_wt(c)? {
+        let sid = r["sid"].as_str().unwrap_or("").to_string();
+        let path = r["path"].as_str().unwrap_or("").to_string();
+        if r["alive"].as_bool() == Some(true) {
+            r["why"] = json!("session alive");
+            kept.push(r);
+            continue;
+        }
+        if r["alive"].is_null() {
+            // no pid recorded: fall back to idle time
+            let mut ts = [r["created"].as_f64(), r["last_open"].as_f64()].iter().flatten().cloned().fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))));
+            if ts.is_none() && r["exists"].as_bool() == Some(true) {
+                ts = mtime(&path);
+            }
+            if let Some(x) = ts {
+                if t - x < idle_hours * 3600.0 {
+                    r["why"] = json!(format!("no pid; idle < {idle_hours}h"));
+                    kept.push(r);
+                    continue;
+                }
+            }
+        }
+        if r["dirty"].as_bool() == Some(true) {
+            // Uncommitted edits are never discarded, and they are not left unseen either.
+            let idle_h = r["last_activity"].as_f64().map(|l| (t - l) / 3600.0);
+            r["why"] = json!("session gone but worktree dirty");
+            if idle_h.map_or(true, |h| h > 24.0) {
+                r["needs_human"] = json!(true);
+            }
+            kept.push(r);
+            continue;
+        }
+        if r["landed"].as_bool() == Some(false) {
+            // A session that died between its commit and the next Stop never submitted.
+            if submit_unlanded && !dry_run {
+                r["submitted"] = submit_orphan(c, &sid, &path, r["branch"].as_str());
+            }
+            r["why"] = json!("session gone but branch unlanded");
+            kept.push(r);
+            continue;
+        }
+        if dry_run {
+            r["dry_run"] = json!(true);
+            removed.push(r);
+            continue;
+        }
+        let res = remove(c, Some(&sid), Some(&path), false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
+        let ok = res["ok"].as_bool() == Some(true);
+        if let (Some(ro), Some(xo)) = (r.as_object_mut(), res.as_object()) {
+            for (k, v) in xo {
+                ro.insert(k.clone(), v.clone());
+            }
+        }
+        if ok {
+            removed.push(r);
+        } else {
+            kept.push(r);
+        }
+    }
+    let stuck: Vec<String> = kept
+        .iter()
+        .filter(|r| r["needs_human"].as_bool() == Some(true) || r["submitted"]["needs_human"].as_bool() == Some(true))
+        .filter_map(|r| r["sid"].as_str().map(|x| x.to_string()))
+        .collect();
+    let due = report_due(&canon(&c.root), &stuck, t, !dry_run);
+    // ok=false makes the command exit 1, so a scheduler can raise it to a person. Only for a
+    // worktree not yet reported: failing every hour on the same worktrees trains people to ignore it.
+    let mut out = json!({"ok": due.is_empty(), "removed": removed, "kept": kept});
+    if !stuck.is_empty() {
+        out["needs_human"] = json!(stuck);
+    }
+    if !due.is_empty() {
+        out["needs_human_new"] = json!(due);
+    }
+    Ok(out)
+}

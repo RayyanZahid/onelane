@@ -1,0 +1,38 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: berth
+            asset: berth-linux-x86_64
+          - os: windows-latest
+            bin: berth.exe
+            asset: berth-windows-x86_64.exe
+          - os: macos-latest
+            bin: berth
+            asset: berth-macos-arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test -- --test-threads=4
+      - run: cargo build --release
+      - name: Upload the binary to the release
+        shell: bash
+        run: |
+          cp "target/release/${{ matrix.bin }}" "${{ matrix.asset }}"
+          gh release create "$TAG" --title "$TAG" --generate-notes || true
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber

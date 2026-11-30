@@ -1,0 +1,362 @@
+//! Claude Code hooks. Each one reads the hook's JSON on stdin and does nothing unless the
+//! session was started by `berth start` (BERTH=1) and its cwd is that session's worktree.
+//!
+//!   berth hook stop          Stop: ask for a commit when the tree is dirty, else submit
+//!                            the branch to the lander in the background.
+//!   berth hook prompt        UserPromptSubmit: show a bounce to the session that owns it, once.
+//!   berth hook session-end   SessionEnd: remove the worktree once its work has landed.
+//!
+//! Every hook fails open: an error prints nothing and exits 0.
+
+use crate::config::{Cfg, Over};
+use crate::lander::Lander;
+use crate::util::*;
+use crate::wt;
+use serde_json::{json, Value};
+use std::io::Read;
+
+pub struct Wt {
+    pub wt: String,
+    pub main: String,
+    pub sid: String,
+    pub branch: String,
+}
+
+fn on() -> bool {
+    std::env::var("BERTH").ok().as_deref() == Some("1")
+}
+
+fn stdin_json() -> Value {
+    let mut s = String::new();
+    let _ = std::io::stdin().read_to_string(&mut s);
+    serde_json::from_str(&s).unwrap_or_else(|_| json!({}))
+}
+
+fn cwd_of(data: &Value) -> String {
+    data["cwd"]
+        .as_str()
+        .map(|x| x.to_string())
+        .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| ".".to_string())
+}
+
+fn sid_ok(sid: &str) -> bool {
+    !sid.is_empty() && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+/// The session worktree at `cwd`, or None. The landing path is active only when all hold:
+///   * BERTH=1, set by `berth start`;
+///   * cwd is a linked git worktree;
+///   * when BERTH_SESSION_WT is set, the worktree's top level is that path. This keeps a
+///     subagent's isolated worktree, which inherits the environment, out of the landing path.
+pub fn detect(cwd: &str) -> Option<Wt> {
+    if !on() {
+        return None;
+    }
+    let o = git_in(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel", "--symbolic-full-name", "HEAD"],
+    );
+    if !o.ok() {
+        return None;
+    }
+    let text = o.text();
+    let l: Vec<&str> = text.lines().map(|x| x.trim()).collect();
+    if l.len() < 3 {
+        return None;
+    }
+    if ckey(l[0]) == ckey(l[1]) {
+        return None; // the main checkout
+    }
+    if let Some(want) = envs("BERTH_SESSION_WT") {
+        if ckey(&want) != ckey(l[2]) {
+            return None; // some other worktree
+        }
+    }
+    let head = l.get(3).copied().unwrap_or("");
+    let sid = head.strip_prefix("refs/heads/s/").map(|x| x.to_string()).or_else(|| envs("BERTH_SESSION_ID"))?;
+    if !sid_ok(&sid) {
+        return None;
+    }
+    let main = envs("BERTH_MAIN").map(|m| canon(&m)).unwrap_or_else(|| parent(&canon(l[1])));
+    Some(Wt { wt: canon(l[2]), main, sid, branch: head.strip_prefix("refs/heads/").unwrap_or(head).to_string() })
+}
+
+fn cfg_for(w: &Wt) -> Option<Cfg> {
+    Cfg::load(&Over { repo: Some(w.main.clone()), root: None, trunk: None }).ok()
+}
+
+fn log(c: &Cfg, rec: Value) {
+    let mut r = rec;
+    r["ts"] = json!(now());
+    r["pid"] = json!(std::process::id());
+    append_line(&pj(&c.state_dir(), "hook.jsonl"), &r.to_string());
+}
+
+fn state_path(c: &Cfg, kind: &str, sid: &str) -> String {
+    pj(&pj(&pj(&c.state_dir(), "hook"), kind), &format!("{sid}.json"))
+}
+
+/// Commits on HEAD whose patch is not yet on trunk. `git cherry` matches by patch id, so a
+/// commit the lander replayed (new sha, same patch) counts as landed.
+fn unlanded(c: &Cfg, cwd: &str) -> Option<Vec<String>> {
+    let o = git_in(cwd, &["cherry", &c.trunk, "HEAD"]);
+    if !o.ok() {
+        return None;
+    }
+    Some(o.raw().lines().filter(|l| l.starts_with('+')).map(|l| l[1..].trim().to_string()).collect())
+}
+
+// ------------------------------------------------------------------ Stop
+
+pub fn stop() -> i32 {
+    if !on() {
+        return 0;
+    }
+    let data = stdin_json();
+    let w = match detect(&cwd_of(&data)) {
+        Some(w) => w,
+        None => return 0,
+    };
+    let c = match cfg_for(&w) {
+        Some(c) => c,
+        None => return 0,
+    };
+    let st = git_in(&w.wt, &["status", "--porcelain"]);
+    if !st.ok() {
+        log(&c, json!({"event": "status-failed", "sid": w.sid, "error": st.err()}));
+        return 0;
+    }
+    let raw = st.raw();
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+    if !lines.is_empty() {
+        if data["stop_hook_active"].as_bool() == Some(true) {
+            // Already blocked once this turn and still dirty: don't loop. The next Stop blocks again.
+            eprintln!("[berth] {} file(s) still uncommitted in {}; not blocking again this turn", lines.len(), w.wt);
+            return 0;
+        }
+        let list: Vec<String> = lines.iter().take(10).map(|l| format!("  {l}")).collect();
+        let more = if lines.len() > 10 { format!("\n  ... and {} more", lines.len() - 10) } else { String::new() };
+        let reason = format!(
+            "UNCOMMITTED CHANGES ({} files) in session worktree {} (branch {}).\n\n\
+             This worktree has exactly one writer (this session), so stage everything and commit with a message that says why:\n  \
+             git add -A && git commit -m \"<what changed and why>\"\n\n\
+             Several commits are fine; each logical unit can be its own. When the tree is clean, the next Stop submits the \
+             branch to the lander in the background. Do not push, and do not commit in the main checkout.\n\n{}{}",
+            lines.len(),
+            w.wt,
+            w.branch,
+            list.join("\n"),
+            more
+        );
+        println!("{}", json!({"decision": "block", "reason": reason}));
+        return 0;
+    }
+
+    let head = git_in(&w.wt, &["rev-parse", "HEAD"]).text();
+    let pending = match unlanded(&c, &w.wt) {
+        Some(p) => p,
+        None => return 0,
+    };
+    if head.is_empty() || pending.is_empty() {
+        return 0; // nothing ahead of trunk
+    }
+    let sp = state_path(&c, "submitted", &w.sid);
+    let prev = read_json(&sp).unwrap_or_else(|| json!({}));
+    let same_head = prev["head"].as_str() == Some(head.as_str());
+    if same_head && prev["state"].as_str() != Some("queued") {
+        return 0; // this exact HEAD was already handled
+    }
+    let (n, rf) = if same_head {
+        // Still queued (a dirty main checkout, say): submit is idempotent and drains the queue again.
+        (prev["n"].as_u64().unwrap_or(1), prev["ref"].as_str().unwrap_or("").to_string())
+    } else {
+        let mut n = prev["n"].as_u64().unwrap_or(0);
+        let refs = git_in(&w.wt, &["for-each-ref", "--format=%(refname)", &format!("refs/heads/wip/{}/", w.sid)]);
+        for r in refs.raw().lines() {
+            if let Some(x) = r.trim().rsplit('/').next().and_then(|t| t.parse::<u64>().ok()) {
+                n = n.max(x);
+            }
+        }
+        (n + 1, format!("wip/{}/{}", w.sid, n + 1))
+    };
+    if rf.is_empty() {
+        return 0;
+    }
+    if !same_head {
+        let o = git_in(&w.wt, &["update-ref", &format!("refs/heads/{rf}"), &head]);
+        if !o.ok() {
+            log(&c, json!({"event": "update-ref-failed", "sid": w.sid, "ref": rf, "error": o.err()}));
+            eprintln!("[berth] update-ref {rf} failed; nothing submitted");
+            return 0;
+        }
+    }
+    let _ = write_json_atomic(&sp, &json!({"sid": w.sid, "head": head, "n": n, "ref": rf, "state": "spawned", "ts": now()}));
+    let job = json!({"sid": w.sid, "ref": rf, "head": head, "main": w.main, "commits": pending.len()});
+    // cwd is the main checkout, so the worker never pins the session worktree open.
+    let pid = spawn_detached(&["hook".to_string(), "worker-submit".to_string(), job.to_string()], &w.main);
+    log(&c, json!({"event": "spawned", "job": job, "worker_pid": pid}));
+    eprintln!("[berth] submitted {rf} ({} commit(s)) in the background", pending.len());
+    0
+}
+
+pub fn worker_submit(job_text: &str) -> i32 {
+    let job: Value = match serde_json::from_str(job_text) {
+        Ok(j) => j,
+        Err(_) => return 0,
+    };
+    let (sid, rf, head, main) = (
+        job["sid"].as_str().unwrap_or("").to_string(),
+        job["ref"].as_str().unwrap_or("").to_string(),
+        job["head"].as_str().unwrap_or("").to_string(),
+        job["main"].as_str().unwrap_or("").to_string(),
+    );
+    let c = match Cfg::load(&Over { repo: Some(main), root: None, trunk: None }) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let t0 = now();
+    let res = Lander::new(&c).submit(&sid, Some(&rf), None, false, 300.0, 3.0);
+    log(&c, json!({"event": "result", "sid": sid, "ref": rf, "head": head, "duration_s": now() - t0, "result": res}));
+    let sp = state_path(&c, "submitted", &sid);
+    let prev = read_json(&sp).unwrap_or_else(|| json!({}));
+    if prev["head"].as_str() == Some(head.as_str()) {
+        let reason = res["reason"].as_str().unwrap_or("");
+        if res["entry_id"].is_null() || reason == "internal" {
+            // A failed submit must not suppress the retry on the next Stop.
+            let _ = std::fs::remove_file(&sp);
+        } else {
+            let mut p = prev;
+            p["state"] = res["state"].clone();
+            p["entry_id"] = res["entry_id"].clone();
+            p["ts"] = json!(now());
+            let _ = write_json_atomic(&sp, &p);
+        }
+    }
+    0
+}
+
+// ------------------------------------------------------------------ UserPromptSubmit
+
+pub fn prompt() -> i32 {
+    if !on() {
+        return 0;
+    }
+    let data = stdin_json();
+    let w = match detect(&cwd_of(&data)) {
+        Some(w) => w,
+        None => return 0,
+    };
+    let c = match cfg_for(&w) {
+        Some(c) => c,
+        None => return 0,
+    };
+    let bounce = match read_json(&pj(&pj(&c.state_dir(), "bounces"), &format!("{}.json", w.sid))) {
+        Some(b) => b,
+        None => return 0,
+    };
+    if bounce["resolved"].as_bool() == Some(true) || bounce["acked"].as_bool() == Some(true) {
+        return 0;
+    }
+    let id = bounce["entry_id"].as_str().unwrap_or("").to_string();
+    let ack_path = state_path(&c, "bounce-ack", &w.sid);
+    let ack = read_json(&ack_path).unwrap_or_else(|| json!({}));
+    if !id.is_empty() && ack["entry_id"].as_str() == Some(id.as_str()) {
+        return 0;
+    }
+    if let Some(h) = bounce["head"].as_str() {
+        let cur = git_in(&w.wt, &["rev-parse", "HEAD"]);
+        if cur.ok() && cur.text() != h {
+            return 0; // the session has moved past the bounced commit
+        }
+    }
+    let files: Vec<String> = bounce["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    let file_list = if files.is_empty() {
+        "  (the lander did not list files)".to_string()
+    } else {
+        let mut v: Vec<String> = files.iter().take(20).map(|x| format!("  - {x}")).collect();
+        if files.len() > 20 {
+            v.push(format!("  ... and {} more", files.len() - 20));
+        }
+        v.join("\n")
+    };
+    let reason = bounce["reason"].as_str().unwrap_or("unknown");
+    let detail = bounce["detail"].as_str().map(|d| format!(" ({})", head_chars(d, 300))).unwrap_or_default();
+    let ctx = format!(
+        "LANDING BOUNCE: your submission {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n\
+         Trunk moved after you branched. Fix it in this worktree ({}):\n  berth wt sync\n  \
+         # resolve each file listed above, then: git add <file> && git rebase --continue\n  \
+         # (a gate failure, as opposed to a conflict: fix the failure and commit)\n\
+         Then end your turn: the Stop hook resubmits the rebased branch.\n\
+         If it bounces again, trunk moved again; sync once more. Don't force anything onto {}, and don't commit in the main checkout.",
+        bounce["ref"].as_str().unwrap_or(""),
+        c.trunk,
+        reason,
+        detail,
+        file_list,
+        w.wt,
+        c.trunk
+    );
+    // Output first, ack second: a hook killed in between shows the bounce again next prompt.
+    println!("{}", json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}));
+    let _ = write_json_atomic(&ack_path, &json!({"entry_id": id, "ts": now()}));
+    0
+}
+
+// ------------------------------------------------------------------ SessionEnd
+
+pub fn session_end() -> i32 {
+    if !on() {
+        return 0;
+    }
+    let data = stdin_json();
+    let why = data["reason"].as_str().unwrap_or("").to_string();
+    if why == "clear" || why == "resume" {
+        return 0; // the same process keeps running in this directory
+    }
+    let w = match detect(&cwd_of(&data)) {
+        Some(w) => w,
+        None => return 0,
+    };
+    let c = match cfg_for(&w) {
+        Some(c) => c,
+        None => return 0,
+    };
+    // Only the session that owns the worktree may retire it. A nested claude inherits this
+    // session's environment, and its SessionEnd must not remove the worktree its parent is using.
+    if let Some(owner) = envs("BERTH_CLAUDE_SESSION_ID") {
+        if data["session_id"].as_str() != Some(owner.as_str()) {
+            log(&c, json!({"event": "kept", "sid": w.sid, "why": "not_owner", "reason": why}));
+            return 0;
+        }
+    }
+    let dirty = git_in(&w.wt, &["status", "--porcelain"]).raw().lines().filter(|l| !l.is_empty()).count();
+    let pending = unlanded(&c, &w.wt).map(|p| p.len()).unwrap_or(1);
+    if dirty > 0 || pending > 0 {
+        log(&c, json!({"event": "kept", "sid": w.sid, "dirty": dirty, "unlanded": pending, "reason": why}));
+        return 0;
+    }
+    let job = json!({"sid": w.sid, "wt": w.wt, "main": w.main});
+    let pid = spawn_detached(&["hook".to_string(), "worker-remove".to_string(), job.to_string()], &w.main);
+    log(&c, json!({"event": "remove-spawned", "job": job, "worker_pid": pid, "reason": why}));
+    0
+}
+
+pub fn worker_remove(job_text: &str) -> i32 {
+    let job: Value = match serde_json::from_str(job_text) {
+        Ok(j) => j,
+        Err(_) => return 0,
+    };
+    // Wait for the exiting claude process to let go of the directory. Windows refuses to
+    // delete a directory that is some process's cwd.
+    sleep(5.0);
+    let main = job["main"].as_str().unwrap_or("").to_string();
+    let sid = job["sid"].as_str().unwrap_or("").to_string();
+    let c = match Cfg::load(&Over { repo: Some(main), root: None, trunk: None }) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let res = wt::remove(&c, Some(&sid), job["wt"].as_str(), false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
+    log(&c, json!({"event": "removed", "sid": sid, "result": res}));
+    0
+}

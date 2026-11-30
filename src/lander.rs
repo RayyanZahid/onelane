@@ -1,0 +1,710 @@
+//! The lander: the one serialized process that moves trunk.
+//!
+//! Sessions work in their own worktree and submit commits here. A land replays the
+//! commits onto trunk with `git merge-tree` (no checkout), runs the gates, and then
+//! advances the main checkout with `git merge --ff-only`. That moves the branch and
+//! the main working tree together. `merge --ff-only` is also the compare-and-swap:
+//! if someone committed in the main checkout meanwhile, the lander recomputes.
+//!
+//! State lives under the common git dir, in `<main>/.git/berth/`:
+//! `entries/<sid>/<n>.json`, `bounces/<sid>.json`, `lander.lock`, `STOP`,
+//! `daemon.json`, `timings.jsonl`.
+//!
+//! The lander never pushes.
+
+use crate::config::Cfg;
+use crate::secrets;
+use crate::util::*;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+const MAX_CAS_TRIES: usize = 3;
+
+pub fn s(e: &Value, k: &str) -> String {
+    e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+fn f(e: &Value, k: &str) -> f64 {
+    e.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0)
+}
+
+fn u(e: &Value, k: &str) -> u64 {
+    e.get(k).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn is_terminal(e: &Value) -> bool {
+    let st = s(e, "state");
+    st == "landed" || st == "bounced"
+}
+
+pub struct Lander<'a> {
+    pub c: &'a Cfg,
+    pub state: String,
+    pub entries_dir: String,
+    pub bounce_dir: String,
+}
+
+impl<'a> Lander<'a> {
+    pub fn new(c: &'a Cfg) -> Lander<'a> {
+        let state = c.state_dir();
+        let entries_dir = pj(&state, "entries");
+        let bounce_dir = pj(&state, "bounces");
+        let _ = std::fs::create_dir_all(&entries_dir);
+        Lander { c, state, entries_dir, bounce_dir }
+    }
+
+    // --- git -----------------------------------------------------------------
+    fn g(&self, args: &[&str]) -> Out {
+        git(args, &G { git_dir: Some(&self.c.common), ..Default::default() })
+    }
+
+    fn go(&self, args: &[&str]) -> Res<String> {
+        let o = self.g(args);
+        if o.ok() {
+            Ok(o.text())
+        } else {
+            Err(format!("git {} -> {}: {}", args.join(" "), o.code, o.err()))
+        }
+    }
+
+    pub fn rev(&self, r: &str) -> Option<String> {
+        let o = self.g(&["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")]);
+        if o.ok() {
+            Some(o.text())
+        } else {
+            None
+        }
+    }
+
+    fn is_ancestor(&self, a: &str, b: &str) -> bool {
+        self.g(&["merge-base", "--is-ancestor", a, b]).ok()
+    }
+
+    fn changed(&self, a: &str, b: &str) -> Res<Vec<String>> {
+        let t = self.go(&["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", a, b])?;
+        Ok(t.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
+    }
+
+    // --- flags -----------------------------------------------------------------
+    pub fn stopped(&self) -> bool {
+        std::path::Path::new(&pj(&self.state, "STOP")).exists()
+    }
+
+    fn lock_path(&self) -> String {
+        pj(&self.state, "lander.lock")
+    }
+
+    fn daemon_alive(&self) -> bool {
+        match read_json(&pj(&self.state, "daemon.json")) {
+            Some(d) => pid_alive(u(&d, "pid") as u32),
+            None => false,
+        }
+    }
+
+    // --- entries ---------------------------------------------------------------
+    fn entry_path(&self, sid: &str, n: u64) -> String {
+        pj(&pj(&self.entries_dir, sid), &format!("{n}.json"))
+    }
+
+    fn save(&self, e: &Value) -> Res<()> {
+        write_json_atomic(&self.entry_path(&s(e, "session"), u(e, "n")), e)
+    }
+
+    fn load(&self, entry_id: &str) -> Option<Value> {
+        let (sid, n) = entry_id.rsplit_once('/')?;
+        let n: u64 = n.parse().ok()?;
+        read_json(&self.entry_path(sid, n)).filter(|v| v.is_object())
+    }
+
+    fn entry_numbers(&self, sid: &str) -> Vec<u64> {
+        list_dir_names(&pj(&self.entries_dir, sid))
+            .iter()
+            .filter_map(|nm| nm.strip_suffix(".json").and_then(|stem| stem.parse::<u64>().ok()))
+            .collect()
+    }
+
+    pub fn entries(&self, sid: Option<&str>) -> Vec<Value> {
+        let sids: Vec<String> = match sid {
+            Some(x) => vec![x.to_string()],
+            None => list_dir_names(&self.entries_dir),
+        };
+        let mut out = Vec::new();
+        for sd in sids {
+            for n in self.entry_numbers(&sd) {
+                if let Some(e) = read_json(&self.entry_path(&sd, n)) {
+                    if e.is_object() {
+                        out.push(e);
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|e| (u(e, "seq"), u(e, "n")));
+        out
+    }
+
+    fn create_entry(&self, sid: &str, head: &str, rf: Option<&str>) -> Res<Value> {
+        let d = pj(&self.entries_dir, sid);
+        std::fs::create_dir_all(&d).map_err(es)?;
+        let mut n = self.entry_numbers(sid).into_iter().max().unwrap_or(0) + 1;
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(self.entry_path(sid, n)) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let wip = match rf {
+            Some(r) if r.starts_with("wip/") => r.to_string(),
+            _ => format!("wip/{sid}/{n}"),
+        };
+        let full = format!("refs/heads/{wip}");
+        if self.rev(&full).as_deref() != Some(head) {
+            let o = self.g(&["update-ref", "-m", &format!("berth submit {sid}/{n}"), &full, head]);
+            if !o.ok() {
+                let _ = std::fs::remove_file(self.entry_path(sid, n));
+                return Err(format!("update-ref {full}: {}", o.err()));
+            }
+        }
+        let e = json!({
+            "entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "ref": wip, "head": head,
+            "seq": now_ns(), "t_submit": now(), "state": "queued", "tries": 0, "next_try_at": 0.0,
+        });
+        self.save(&e)?;
+        Ok(e)
+    }
+
+    // --- submit ------------------------------------------------------------------
+    pub fn submit(&self, sid: &str, rf: Option<&str>, cwd: Option<&str>, wait: bool, timeout: f64, lock_wait: f64) -> Value {
+        let t0 = now();
+        let fail = |reason: &str, detail: String| json!({"ok": false, "state": "bounced", "entry_id": null, "reason": reason, "detail": detail});
+        let sid = match sanitize_sid(sid) {
+            Ok(x) => x,
+            Err(e) => return fail("bad_session", e),
+        };
+        let head = match rf {
+            Some(r) => match self.rev(&format!("refs/heads/{r}")).or_else(|| self.rev(r)) {
+                Some(h) => h,
+                None => return fail("ref_not_found", format!("no commit for ref {r:?}")),
+            },
+            None => {
+                let o = git_in(cwd.unwrap_or("."), &["rev-parse", "HEAD"]);
+                if !o.ok() {
+                    return fail("ref_not_found", o.err());
+                }
+                o.text()
+            }
+        };
+        for e in self.entries(Some(&sid)) {
+            // idempotent: the same head is already queued
+            if s(&e, "state") == "queued" && s(&e, "head") == head {
+                return self.finish_submit(e, wait, timeout, lock_wait, t0);
+            }
+        }
+        let e = match self.create_entry(&sid, &head, rf) {
+            Ok(x) => x,
+            Err(err) => return fail("internal", err),
+        };
+        if let Some(trunk) = self.rev(&self.c.trunk_ref()) {
+            if self.is_ancestor(&head, &trunk) {
+                self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
+                self.del_wip(&e);
+            }
+        }
+        self.finish_submit(e, wait, timeout, lock_wait, t0)
+    }
+
+    fn finish_submit(&self, e: Value, wait: bool, timeout: f64, lock_wait: f64, t0: f64) -> Value {
+        let eid = s(&e, "entry_id");
+        let deadline = t0 + if wait { timeout } else { lock_wait };
+        loop {
+            let mut cur = self.load(&eid).unwrap_or_else(|| e.clone());
+            if is_terminal(&cur) {
+                break;
+            }
+            if !self.stopped() && !self.daemon_alive() {
+                // No daemon holds the queue, so drain it here.
+                if let Some(lk) = Lock::acquire(&self.lock_path()) {
+                    self.drain_once();
+                    drop(lk);
+                    cur = self.load(&eid).unwrap_or_else(|| e.clone());
+                    if is_terminal(&cur) || !wait {
+                        break;
+                    }
+                }
+            } else if !wait {
+                break;
+            }
+            if now() >= deadline {
+                break;
+            }
+            let nxt = f(&cur, "next_try_at");
+            sleep(if wait { (nxt - now()).max(0.05).min(0.25) } else { 0.1 });
+        }
+        Self::public(&self.load(&eid).unwrap_or(e))
+    }
+
+    pub fn public(e: &Value) -> Value {
+        let st = s(e, "state");
+        let mut o = serde_json::Map::new();
+        o.insert("ok".to_string(), json!(st != "bounced"));
+        for k in ["state", "entry_id", "ref", "head"] {
+            o.insert(k.to_string(), e.get(k).cloned().unwrap_or(Value::Null));
+        }
+        for k in ["files", "reason", "detail", "sha", "fix", "bounce_file", "tries", "note", "next_try_at"] {
+            if let Some(v) = e.get(k) {
+                let empty = v.is_null() || v.as_str() == Some("") || v.as_array().map(|a| a.is_empty()).unwrap_or(false);
+                if !empty || k == "files" {
+                    o.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        if st != "queued" {
+            o.remove("next_try_at");
+        }
+        Value::Object(o)
+    }
+
+    // --- drain ---------------------------------------------------------------------
+    /// Land everything eligible right now. The caller holds the lock. Deferred entries stay queued.
+    pub fn drain_once(&self) -> Vec<Value> {
+        let mut done: Vec<Value> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        while !self.stopped() {
+            let t = now();
+            let todo: Vec<Value> = self
+                .entries(None)
+                .into_iter()
+                .filter(|e| s(e, "state") == "queued" && f(e, "next_try_at") <= t && !seen.contains(&s(e, "entry_id")))
+                .collect();
+            if todo.is_empty() {
+                break;
+            }
+            let group: Vec<Value> = todo.into_iter().take(self.c.batch.max(1)).collect();
+            for e in &group {
+                seen.insert(s(e, "entry_id"));
+            }
+            match self.land_group(group.clone()) {
+                Ok(mut r) => done.append(&mut r),
+                Err(ex) => {
+                    // A lander fault is never the session's fault: defer, do not bounce.
+                    for e in &group {
+                        let cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+                        if s(&cur, "state") == "queued" {
+                            done.push(self.defer(&cur, "internal", Vec::new(), &ex));
+                        } else {
+                            done.push(cur);
+                        }
+                    }
+                }
+            }
+        }
+        done
+    }
+
+    pub fn run(&self, once: bool) -> i32 {
+        let lk = match Lock::acquire(&self.lock_path()) {
+            Some(l) => l,
+            None => {
+                println!("{}", json!({"ok": false, "reason": "another lander holds the lock"}));
+                return 2;
+            }
+        };
+        let dpath = pj(&self.state, "daemon.json");
+        if !once {
+            let _ = write_json_atomic(&dpath, &json!({"pid": std::process::id(), "started": now()}));
+        }
+        loop {
+            if self.stopped() {
+                break;
+            }
+            for e in self.drain_once() {
+                println!("{}", Self::public(&e));
+            }
+            if once {
+                break;
+            }
+            sleep(0.25);
+        }
+        if !once {
+            let _ = std::fs::remove_file(&dpath);
+        }
+        drop(lk);
+        0
+    }
+
+    // --- replay ----------------------------------------------------------------------
+    /// Cherry-pick base..head onto `onto`, one commit at a time, with merge-tree.
+    /// Returns (None, files) on a textual conflict.
+    fn replay(&self, onto: &str, base: &str, head: &str) -> Res<(Option<String>, Vec<String>)> {
+        let commits = self.go(&["rev-list", "--reverse", "--topo-order", &format!("{base}..{head}")])?;
+        let mut tip = onto.to_string();
+        for c in commits.split_whitespace() {
+            let o = self.g(&["show", "-s", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%P", c]);
+            if !o.ok() {
+                return Err(o.err());
+            }
+            let raw = o.raw();
+            let raw = raw.trim_end_matches(['\n', '\r']);
+            let parts: Vec<&str> = raw.split('\0').collect();
+            if parts.len() < 4 {
+                return Err(format!("could not read commit {c}"));
+            }
+            let ps: Vec<&str> = parts[3].split_whitespace().collect();
+            if ps.len() != 1 {
+                let short = head_chars(c, 8);
+                return Ok((None, vec![format!("(commit {short} is a merge or a root commit: rebase the branch linear and resubmit)")]));
+            }
+            let msg = self.g(&["log", "-1", "--format=%B", c]).stdout;
+            let mb = format!("--merge-base={}", ps[0]);
+            let p = self.g(&["-c", "core.quotepath=false", "merge-tree", "--write-tree", "--name-only", "--no-messages", &mb, &tip, c]);
+            let text = p.raw();
+            let lines: Vec<&str> = text.lines().collect();
+            if p.code == 1 {
+                let mut files: Vec<String> = lines.iter().skip(1).filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect();
+                files.sort();
+                files.dedup();
+                return Ok((None, files));
+            }
+            if p.code != 0 {
+                return Err(format!("merge-tree failed on {}: {}", head_chars(c, 8), p.err()));
+            }
+            let tree = lines.first().map(|l| l.trim().to_string()).unwrap_or_default();
+            if tree == self.go(&["rev-parse", &format!("{tip}^{{tree}}")])? {
+                continue; // already upstream
+            }
+            let env = vec![
+                ("GIT_AUTHOR_NAME", parts[0].to_string()),
+                ("GIT_AUTHOR_EMAIL", parts[1].to_string()),
+                ("GIT_AUTHOR_DATE", parts[2].to_string()),
+                ("GIT_COMMITTER_NAME", "berth-lander".to_string()),
+                ("GIT_COMMITTER_EMAIL", self.c.email("lander")),
+            ];
+            let o = git(
+                &["commit-tree", &tree, "-p", &tip],
+                &G { git_dir: Some(&self.c.common), env, input: Some(msg.as_slice()), ..Default::default() },
+            );
+            if !o.ok() {
+                return Err(format!("commit-tree: {}", o.err()));
+            }
+            tip = o.text();
+        }
+        Ok((Some(tip), Vec::new()))
+    }
+
+    // --- gates -------------------------------------------------------------------------
+    /// Conflict markers, then the credential check on added lines, then each gate command.
+    fn run_gates(&self, base: &str, cand: &str) -> Res<(bool, String)> {
+        let listed = self.go(&["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "--diff-filter=d", base, cand])?;
+        let changed: Vec<String> = listed.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+
+        let mut hits: Vec<String> = Vec::new();
+        for file in &changed {
+            let o = self.g(&["cat-file", "-p", &format!("{cand}:{file}")]);
+            if !o.ok() || o.stdout.iter().take(8192).any(|b| *b == 0) {
+                continue;
+            }
+            for (i, line) in o.raw().lines().enumerate() {
+                let marker = line.starts_with("<<<<<<< ")
+                    || line.starts_with(">>>>>>> ")
+                    || line.starts_with("||||||| ")
+                    || line == "<<<<<<<"
+                    || line == ">>>>>>>";
+                if marker {
+                    hits.push(format!("{}:{}: {}", file, i + 1, head_chars(line, 80)));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            hits.truncate(20);
+            return Ok((false, format!("conflict markers:\n{}", hits.join("\n"))));
+        }
+
+        if self.c.secret_scan {
+            let o = self.g(&["diff", "--unified=0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR", base, cand]);
+            for line in o.raw().lines() {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    if let Some(kind) = secrets::find(&line[1..]) {
+                        return Ok((false, format!("secret scan: the added lines hold what looks like {kind}")));
+                    }
+                }
+            }
+        }
+
+        for cmd in &self.c.gate_cmds {
+            let env = [
+                ("BERTH_GIT_DIR", self.c.common.clone()),
+                ("BERTH_MAIN", self.c.main.clone()),
+                ("BERTH_BASE", base.to_string()),
+                ("BERTH_CANDIDATE", cand.to_string()),
+                ("BERTH_CHANGED_FILES", changed.join("\n")),
+            ];
+            let (code, out) = shell(cmd, &env, &self.c.main, 600.0);
+            if code != 0 {
+                return Ok((false, format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000))));
+            }
+        }
+        Ok((true, String::new()))
+    }
+
+    // --- advance the main checkout -------------------------------------------------------
+    /// Returns (kind, files, detail). kind: ok | moved | dirty_overlap | busy | not_on_trunk.
+    fn advance_main(&self, old: &str, new: &str) -> (&'static str, Vec<String>, String) {
+        let head_ref = git_in(&self.c.main, &["symbolic-ref", "-q", "HEAD"]).text();
+        if head_ref != self.c.trunk_ref() {
+            let shown = if head_ref.is_empty() { "detached".to_string() } else { head_ref };
+            return ("not_on_trunk", Vec::new(), format!("main checkout HEAD is {shown}, not {}", self.c.trunk));
+        }
+        if self.rev(&self.c.trunk_ref()).as_deref() != Some(old) {
+            return ("moved", Vec::new(), String::new());
+        }
+        // LC_ALL=C keeps git's messages in English, because the refusal is read below.
+        let p = git(
+            &["merge", "--ff-only", "--no-autostash", "--no-stat", "-q", new],
+            &G { cwd: Some(&self.c.main), env: vec![("LC_ALL", "C".to_string())], ..Default::default() },
+        );
+        let err = p.both();
+        if p.ok() && self.rev(&self.c.trunk_ref()).as_deref() == Some(new) {
+            return ("ok", Vec::new(), String::new());
+        }
+        if err.contains("would be overwritten") {
+            let mut files: Vec<String> = Vec::new();
+            let mut grab = false;
+            for line in err.lines() {
+                if line.contains("would be overwritten") {
+                    grab = true;
+                    continue;
+                }
+                if grab {
+                    if (line.starts_with('\t') || line.starts_with("  ")) && !line.trim().is_empty() {
+                        files.push(line.trim().to_string());
+                    } else if !line.trim().is_empty() {
+                        grab = false;
+                    }
+                }
+            }
+            files.sort();
+            files.dedup();
+            return ("dirty_overlap", files, tail_chars(err.trim(), 1500));
+        }
+        let low = err.to_lowercase();
+        if low.contains("not possible to fast-forward") || low.contains("non-fast-forward") || low.contains("diverging") {
+            return ("moved", Vec::new(), err.trim().to_string());
+        }
+        let detail = tail_chars(err.trim(), 1500);
+        ("busy", Vec::new(), if detail.is_empty() { format!("merge exit {}", p.code) } else { detail })
+    }
+
+    // --- land ------------------------------------------------------------------------------
+    /// Replay a FIFO group onto one candidate, gate once, advance main once.
+    ///
+    /// An entry that conflicts with trunk plus the entries ahead of it bounces alone. If the
+    /// combined gate fails, or the main checkout refuses the combined fast-forward, fall back
+    /// to one entry at a time so a bad entry only ever affects itself.
+    fn land_group(&self, group: Vec<Value>) -> Res<Vec<Value>> {
+        let t_start = now();
+        let mut group = group;
+        let mut results: Vec<Value> = Vec::new();
+        for _ in 0..MAX_CAS_TRIES {
+            let old = self.rev(&self.c.trunk_ref()).ok_or_else(|| format!("trunk {} not found", self.c.trunk))?;
+            let mut tip = old.clone();
+            let mut members: Vec<(Value, String, Vec<String>)> = Vec::new();
+            for e in &group {
+                let head = s(e, "head");
+                if self.rev(&head).is_none() {
+                    results.push(self.bounce(e, "ref_gone", Vec::new(), "submitted commit no longer exists", t_start, 0.0));
+                    continue;
+                }
+                if self.is_ancestor(&head, &tip) {
+                    members.push((e.clone(), tip.clone(), Vec::new()));
+                    continue;
+                }
+                let mb = self.go(&["merge-base", &tip, &head])?;
+                let (new, conflicts) = if mb == tip { (Some(head.clone()), Vec::new()) } else { self.replay(&tip, &mb, &head)? };
+                match new {
+                    None => results.push(self.bounce(e, "conflict", conflicts, "textual conflict with trunk", t_start, 0.0)),
+                    Some(n) => {
+                        let ch = self.changed(&tip, &n)?;
+                        members.push((e.clone(), n.clone(), ch));
+                        tip = n;
+                    }
+                }
+            }
+            if members.is_empty() {
+                return Ok(results);
+            }
+            if tip == old {
+                for (e, _, _) in &members {
+                    results.push(self.landed(e, &old, Vec::new(), t_start, 0.0, group.len(), Some("nothing new")));
+                }
+                return Ok(results);
+            }
+            let tg = now();
+            let (ok, why) = self.run_gates(&old, &tip)?;
+            let gate_s = now() - tg;
+            if !ok {
+                if members.len() > 1 {
+                    for (e, _, _) in members {
+                        results.extend(self.land_group(vec![e])?);
+                    }
+                    return Ok(results);
+                }
+                let ch = self.changed(&old, &tip)?;
+                results.push(self.bounce(&members[0].0, "gate_failed", ch, &why, t_start, gate_s));
+                return Ok(results);
+            }
+            let (kind, files, detail) = self.advance_main(&old, &tip);
+            if kind == "ok" {
+                let n = members.len();
+                for (e, sha, fl) in &members {
+                    results.push(self.landed(e, sha, fl.clone(), t_start, gate_s, n, None));
+                }
+                return Ok(results);
+            }
+            if kind == "moved" {
+                // Trunk moved under us: recompute.
+                group = members.into_iter().map(|m| m.0).collect();
+                continue;
+            }
+            if members.len() > 1 {
+                for (e, _, _) in members {
+                    results.extend(self.land_group(vec![e])?);
+                }
+                return Ok(results);
+            }
+            let reason = match kind {
+                "dirty_overlap" => "main_dirty_overlap",
+                "not_on_trunk" => "main_not_on_trunk",
+                _ => "main_busy",
+            };
+            let fl = if files.is_empty() { self.changed(&old, &tip)? } else { files };
+            results.push(self.defer(&members[0].0, reason, fl, &detail));
+            return Ok(results);
+        }
+        for e in &group {
+            results.push(self.defer(e, "trunk_kept_moving", Vec::new(), "trunk moved during every attempt"));
+        }
+        Ok(results)
+    }
+
+    // --- outcomes ----------------------------------------------------------------------------
+    fn del_wip(&self, e: &Value) {
+        let _ = self.g(&["update-ref", "-d", &format!("refs/heads/{}", s(e, "ref")), &s(e, "head")]);
+    }
+
+    fn terminal(&self, e: &Value, state: &str, extra: Value) -> Value {
+        let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+        if let Some(o) = cur.as_object_mut() {
+            if let Some(x) = extra.as_object() {
+                for (k, v) in x {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+            o.insert("state".to_string(), json!(state));
+            o.insert("t_end".to_string(), json!(now()));
+            o.remove("next_try_at");
+        }
+        let _ = self.save(&cur);
+        let mut row = serde_json::Map::new();
+        for k in ["entry_id", "state", "reason", "sha", "t_submit", "t_start", "t_end", "gate_s", "batch_size", "tries"] {
+            row.insert(k.to_string(), cur.get(k).cloned().unwrap_or(Value::Null));
+        }
+        append_line(&pj(&self.state, "timings.jsonl"), &Value::Object(row).to_string());
+        cur
+    }
+
+    fn landed(&self, e: &Value, sha: &str, files: Vec<String>, t_start: f64, gate_s: f64, batch_size: usize, note: Option<&str>) -> Value {
+        let mut extra = json!({"sha": sha, "files": files, "t_start": t_start, "gate_s": round3(gate_s), "batch_size": batch_size});
+        if let Some(n) = note {
+            extra["note"] = json!(n);
+        }
+        let r = self.terminal(e, "landed", extra);
+        self.del_wip(e);
+        self.resolve_bounce(e);
+        r
+    }
+
+    fn bounce_file(&self, sid: &str) -> String {
+        pj(&self.bounce_dir, &format!("{sid}.json"))
+    }
+
+    fn bounce(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str, t_start: f64, gate_s: f64) -> Value {
+        let sid = s(e, "session");
+        let fix = self.bounce_fix(&sid, reason);
+        let bfile = self.bounce_file(&sid);
+        let r = self.terminal(
+            e,
+            "bounced",
+            json!({"reason": reason, "files": files, "detail": detail, "fix": fix, "bounce_file": bfile,
+                   "t_start": t_start, "gate_s": round3(gate_s)}),
+        );
+        let mut hist: Vec<Value> = read_json(&bfile)
+            .and_then(|rec| rec.get("history").and_then(|h| h.as_array().cloned()))
+            .unwrap_or_default();
+        if hist.len() > 19 {
+            hist = hist.split_off(hist.len() - 19);
+        }
+        let latest = json!({
+            "session": sid, "entry_id": s(e, "entry_id"), "ref": s(e, "ref"), "head": s(e, "head"), "reason": reason,
+            "files": files, "detail": detail, "fix": fix, "bounced_at": now(), "resolved": false,
+        });
+        hist.push(latest.clone());
+        let mut rec = latest;
+        rec["history"] = Value::Array(hist);
+        let _ = write_json_atomic(&bfile, &rec);
+        r
+    }
+
+    fn bounce_fix(&self, sid: &str, reason: &str) -> String {
+        let resubmit = format!("berth lander submit --session {sid}");
+        if ["conflict", "main_dirty_overlap", "ref_gone", "internal"].contains(&reason) {
+            return format!(
+                "in the session worktree: berth wt sync && {resubmit}   (if the rebase stops: resolve, `git rebase --continue`, \
+                 then resubmit. If it bounces again, trunk moved again: sync again before resubmitting.)"
+            );
+        }
+        format!("fix the gate failure in `detail`, commit, then: {resubmit}")
+    }
+
+    fn resolve_bounce(&self, e: &Value) {
+        let bfile = self.bounce_file(&s(e, "session"));
+        if let Some(mut rec) = read_json(&bfile) {
+            if rec.is_object() && rec.get("resolved").and_then(|v| v.as_bool()) != Some(true) {
+                rec["resolved"] = json!(true);
+                rec["resolved_by"] = json!(s(e, "entry_id"));
+                rec["resolved_at"] = json!(now());
+                let _ = write_json_atomic(&bfile, &rec);
+            }
+        }
+    }
+
+    fn defer(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str) -> Value {
+        let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+        let tries = u(&cur, "tries") + 1;
+        if tries >= self.c.max_tries as u64 {
+            cur["tries"] = json!(tries);
+            let _ = self.save(&cur);
+            return self.bounce(&cur, reason, files, detail, now(), 0.0);
+        }
+        let delay = (self.c.retry_base_s * 2f64.powi(tries as i32 - 1)).min(self.c.retry_cap_s);
+        cur["tries"] = json!(tries);
+        cur["next_try_at"] = json!(now() + delay);
+        cur["reason"] = json!(reason);
+        cur["files"] = json!(files);
+        cur["detail"] = json!(detail);
+        let _ = self.save(&cur);
+        cur
+    }
+
+    pub fn set_stopped(&self, stop: bool) {
+        let p = pj(&self.state, "STOP");
+        if stop {
+            let _ = std::fs::write(&p, "");
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}

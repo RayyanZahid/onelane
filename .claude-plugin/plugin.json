@@ -1,0 +1,5 @@
+{
+  "name": "berth",
+  "version": "0.1.0",
+  "description": "One git worktree per Claude Code session, and one lander that moves trunk. Needs the berth binary on PATH."
+}

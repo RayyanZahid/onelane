@@ -1,0 +1,15 @@
+[package]
+name = "berth"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "One git worktree per Claude Code session, and one lander that moves trunk"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
