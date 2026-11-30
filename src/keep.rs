@@ -175,8 +175,23 @@ pub fn ledger_path(c: &Cfg) -> String {
 
 /// Where Claude Code files the transcripts of a session started in `path`.
 pub fn transcript_dir(path: &str) -> String {
-    let enc: String = norm(path).chars().map(|ch| if ch == ':' || ch == '\\' || ch == '/' { '-' } else { ch }).collect();
-    pj(&pj(&pj(&home(), ".claude"), "projects"), &enc)
+    pj(&pj(&pj(&home(), ".claude"), "projects"), &project_name(&norm(path)))
+}
+
+/// Claude Code turns every character that is not a letter or a digit into '-'.
+/// "C:\Docs\Sandbox VR" is filed as "C--Docs-Sandbox-VR".
+pub fn project_name(path: &str) -> String {
+    path.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn project_names_match_claude_code() {
+        assert_eq!(super::project_name(r"C:\Users\me\Documents\Sandbox VR"), "C--Users-me-Documents-Sandbox-VR");
+        assert_eq!(super::project_name(r"C:\berth-test\wt\70cfa541"), "C--berth-test-wt-70cfa541");
+        assert_eq!(super::project_name("/home/me/wt/my.app_v2/abcd1234"), "-home-me-wt-my-app-v2-abcd1234");
+    }
 }
 
 /// The session's first real prompt, read from its Claude Code transcript (best effort).

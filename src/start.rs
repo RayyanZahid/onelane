@@ -106,7 +106,8 @@ pub fn start(argv: &[String]) -> i32 {
     }
     let session = session.unwrap_or_else(uuid4);
 
-    if !wt::ext_on(&c.main) {
+    let pinned = std::path::Path::new(&pj(&c.state_dir(), "trunk")).is_file();
+    if !wt::ext_on(&c.main) || !pinned {
         if let Err(e) = wt::init(&c) {
             eprintln!("berth: {e}");
             return 1;

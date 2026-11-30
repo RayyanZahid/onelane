@@ -183,6 +183,8 @@ berth init
 
 It turns on git's per-worktree config, which berth needs so a session identity never lands in the shared config. It also prints what berth detected: the main checkout, the trunk branch and the folder for worktrees.
 
+`berth init` pins trunk to the branch your main checkout is on at that moment and saves it in `.git/berth/trunk`. If you later check out another branch in the main checkout, berth won't treat that branch as trunk. Lands wait instead, and bounce with `main_not_on_trunk` if you don't switch back. To change trunk on purpose, run `berth init --trunk <branch>`.
+
 Next, register the three hooks. Add this to `~/.claude/settings.json`, or merge it into the hooks you already have.
 
 ```json
@@ -235,7 +237,7 @@ A failed land is called a bounce. The lander writes the reason, the files and th
 
 The usual reason is `conflict`, which means trunk changed the same lines. The fix is to run `berth wt sync` in the worktree, resolve the files and end the turn. The Stop hook then submits again.
 
-The reason `main_dirty_overlap` means your main checkout has uncommitted edits to a file the land touches. The lander never overwrites those edits. It retries with a growing wait and bounces after six tries.
+The reason `main_dirty_overlap` means your main checkout has uncommitted edits to a file the land touches. The lander never overwrites those edits. The background worker the Stop hook started keeps retrying after 2, 4, 8, 16 and 32 seconds, and bounces after the sixth try. The worker keeps going after the session ends, so the land goes through if you commit or undo your edit within about a minute. After the bounce, the hourly sweep below lands it once the main checkout is clean.
 
 The reason `gate_failed` means a gate refused the commit. The detail field says which one.
 
@@ -268,7 +270,7 @@ berth works with no settings. To change a default, add `.berth.json` to the root
 
 | key | default | meaning |
 |---|---|---|
-| `trunk` | the branch your main checkout is on | the branch the lander moves |
+| `trunk` | the branch pinned by `berth init` | the branch the lander moves |
 | `root` | `C:\wt\<repo>` on Windows, `~/wt/<repo>` elsewhere | where session worktrees live |
 | `sparse_exclude` | none | top-level folders to leave out of each worktree |
 | `dir_links` | `.venv` | folders linked from the main checkout into each worktree |
@@ -298,7 +300,7 @@ berth lander stop                  pause landing; submissions only queue
 berth lander resume
 ```
 
-`berth wt sweep --submit-unlanded` also lands the committed work of a session that crashed. Run it from a scheduler every hour if your sessions die often.
+`berth wt sweep --submit-unlanded` also lands the committed work of a session that crashed. A crashed session never runs its Stop or SessionEnd hook, so nothing else picks that work up. Run the sweep from a scheduler every hour: Task Scheduler on Windows, cron on Linux, launchd on macOS. Run it from the main checkout. A session counts as gone once it has written nothing for 6 hours, so the sweep never touches a live session.
 
 ## What berth protects
 

@@ -71,7 +71,18 @@ impl Cfg {
             .or_else(|| envs("BERTH_TRUNK"))
             .or_else(|| fstr(&file, "trunk"))
             .or_else(|| {
-                // The lander advances the main checkout, so trunk is the branch it has checked out.
+                // Pinned by `berth init`. Without the pin, checking out another branch in the main
+                // checkout would silently make that branch trunk.
+                let t = std::fs::read_to_string(pj(&pj(&common, "berth"), "trunk")).ok()?;
+                let t = t.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            })
+            .or_else(|| {
+                // Not initialised yet: the lander advances the main checkout, so use its branch.
                 let r = git_in(&main, &["symbolic-ref", "-q", "--short", "HEAD"]);
                 if r.ok() && !r.text().is_empty() {
                     Some(r.text())

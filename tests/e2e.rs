@@ -270,6 +270,124 @@ fn sync_rebases_a_session_onto_trunk() {
 }
 
 #[test]
+fn init_pins_trunk_against_a_checkout_in_main() {
+    let e = setup("pin");
+    let (sid, path) = session(&e, "baba0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+    // Someone switches the main checkout to another branch. Trunk must stay main.
+    git(&e.main, &["switch", "-q", "-c", "experiment"]);
+    let (code, v) = submit(&e, &sid, &["--max-tries", "1"]);
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["reason"], "main_not_on_trunk", "{v}");
+    assert_eq!(git(&e.main, &["rev-parse", "experiment"]), git(&e.main, &["rev-parse", "main"]), "neither branch moved");
+}
+
+#[test]
+fn the_background_worker_retries_a_deferred_land() {
+    let e = setup("defer");
+    let (_sid, path) = session(&e, "bcbc0001");
+    let ps = path.to_string_lossy().to_string();
+    let ms = e.main.to_string_lossy().to_string();
+    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let input = serde_json::json!({"cwd": ps}).to_string();
+
+    commit(&path, "a.txt", "one\ntwo\nthree\nfour\n", "append to a");
+    std::fs::write(e.main.join("a.txt"), "half-done edit in main\n").unwrap();
+    let (code, _) = run(&e, &path, &["hook", "stop"], &env, Some(&input));
+    assert_eq!(code, 0);
+    // Wait until the lander has tried once and deferred, then let the person finish their edit.
+    let t0 = Instant::now();
+    loop {
+        let (_, st) = berth(&e, &["lander", "status", "--session", "bcbc0001"]);
+        if st[0]["tries"].as_u64().unwrap_or(0) >= 1 && st[0]["state"] == "queued" {
+            assert_eq!(st[0]["reason"], "main_dirty_overlap", "{st}");
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "the first try never deferred: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    git(&e.main, &["checkout", "--", "a.txt"]);
+
+    let t0 = Instant::now();
+    let landed = || std::fs::read_to_string(e.main.join("a.txt")).unwrap_or_default().contains("four");
+    while !landed() && t0.elapsed() < Duration::from_secs(90) {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(landed(), "the worker kept retrying until the land went through");
+}
+
+#[test]
+fn the_sweep_lands_a_dead_session_after_main_is_clean_again() {
+    let e = setup("sweep");
+    let (sid, path) = session(&e, "bebe0001");
+    commit(&path, "a.txt", "one\ntwo\nthree\nfour\n", "append to a");
+    std::fs::write(e.main.join("a.txt"), "half-done edit in main\n").unwrap();
+    let (_, v) = submit(&e, &sid, &["--max-tries", "1"]);
+    assert_eq!(v["reason"], "main_dirty_overlap", "{v}");
+    git(&e.main, &["checkout", "--", "a.txt"]);
+
+    // The session is gone (no recent activity), its commit unlanded, trunk unchanged.
+    let sweep = |e: &Env| {
+        let (code, out) = run(e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("BERTH_ACTIVE_HOURS", "0")], None);
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+        (code, v)
+    };
+    let (_, v) = sweep(&e);
+    assert_eq!(v["kept"][0]["submitted"]["state"], "landed", "{v}");
+    assert!(std::fs::read_to_string(e.main.join("a.txt")).unwrap().contains("four"));
+
+    let (code, v) = sweep(&e);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["removed"][0]["sid"], sid.as_str(), "{v}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_foreign_branch_in_a_session_worktree_goes_to_a_person() {
+    let e = setup("foreign");
+    let (_sid, path) = session(&e, "bfbf0001");
+    git(&path, &["switch", "-q", "-c", "side"]);
+    commit(&path, "s.txt", "side work\n", "side work");
+    let (code, out) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("BERTH_ACTIVE_HOURS", "0")], None);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 1, "a stranded worktree is reported: {v}");
+    assert_eq!(v["needs_human_new"][0], "bfbf0001", "{v}");
+    assert!(path.join("s.txt").is_file(), "nothing was removed");
+    // Reported once. The next hourly run stays quiet about it.
+    let (code, _) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("BERTH_ACTIVE_HOURS", "0")], None);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn a_bounce_is_shown_once() {
+    let e = setup("shown");
+    let (s1, p1) = session(&e, "bdbd0001");
+    let (s2, p2) = session(&e, "bdbd0002");
+    commit(&p1, "a.txt", "ONE from first\ntwo\nthree\n", "edit a");
+    commit(&p2, "a.txt", "ONE from second\ntwo\nthree\n", "edit a differently");
+    submit(&e, &s1, &[]);
+    let (_, v) = submit(&e, &s2, &[]);
+    assert_eq!(v["reason"], "conflict", "{v}");
+
+    let ps = p2.to_string_lossy().to_string();
+    let ms = e.main.to_string_lossy().to_string();
+    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let input = serde_json::json!({"cwd": ps}).to_string();
+    let (_, first) = run(&e, &p2, &["hook", "prompt"], &env, Some(&input));
+    let v: Value = serde_json::from_str(first.trim()).unwrap_or_else(|_| panic!("not JSON: {first}"));
+    let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(ctx.contains("LANDING BOUNCE") && ctx.contains("a.txt"), "{ctx}");
+    let (_, second) = run(&e, &p2, &["hook", "prompt"], &env, Some(&input));
+    assert!(second.trim().is_empty(), "the same bounce is not shown twice: {second}");
+
+    // The session that did not bounce sees nothing, and never runs git to find that out.
+    let p1s = p1.to_string_lossy().to_string();
+    let env1 = [("BERTH", "1"), ("BERTH_SESSION_WT", p1s.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let (_, other) = run(&e, &p1, &["hook", "prompt"], &env1, Some(&serde_json::json!({"cwd": p1s}).to_string()));
+    assert!(other.trim().is_empty(), "{other}");
+}
+
+#[test]
 fn the_stop_hook_blocks_dirty_and_submits_clean() {
     let e = setup("hook");
     let (_sid, path) = session(&e, "afaf0001");

@@ -187,6 +187,12 @@ pub fn init(c: &Cfg) -> Res<Value> {
         git_must(&c.main, &["config", "extensions.worktreeConfig", "true"])?;
     }
     std::fs::create_dir_all(c.state_dir()).map_err(es)?;
+    // Pin trunk. c.trunk is already the pinned value unless a flag, BERTH_TRUNK or
+    // .berth.json says otherwise, so running init again changes nothing by accident.
+    if !git_in(&c.main, &["rev-parse", "--verify", "-q", &c.trunk_ref()]).ok() {
+        return Err(format!("trunk branch {} does not exist; pass --trunk <branch>", c.trunk));
+    }
+    std::fs::write(pj(&c.state_dir(), "trunk"), format!("{}\n", c.trunk)).map_err(es)?;
     Ok(json!({"ok": true, "main": c.main, "trunk": c.trunk, "root": c.root, "state": c.state_dir(),
               "identity": c.email("<sid>")}))
 }
@@ -545,8 +551,17 @@ fn submit_orphan(c: &Cfg, sid: &str, path: &str, branch: Option<&str>) -> Value 
     }
     let l = Lander::new(c);
     let head = git_in(&c.main, &["rev-parse", &format!("refs/heads/{own}")]).text();
-    let bounced_here = l.entries(Some(sid)).iter().any(|e| crate::lander::s(e, "head") == head && crate::lander::s(e, "state") == "bounced");
-    if bounced_here {
+    let bounce_reason = l
+        .entries(Some(sid))
+        .iter()
+        .rev()
+        .find(|e| crate::lander::s(e, "head") == head && crate::lander::s(e, "state") == "bounced")
+        .map(|e| crate::lander::s(e, "reason"));
+    // These bounces came from the main checkout or the lander, never from the commit itself.
+    // Once main is clean the same commit can land as it is, so resubmit without a rebase.
+    let transient = ["main_dirty_overlap", "main_busy", "main_not_on_trunk", "trunk_kept_moving", "internal"];
+    let needs_rebase = bounce_reason.as_deref().map_or(false, |r| !transient.contains(&r));
+    if needs_rebase {
         if !Path::new(path).is_dir() {
             return json!({"state": "bounced", "needs_human": true, "reason": "no worktree to rebase in"});
         }

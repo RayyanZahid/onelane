@@ -172,7 +172,10 @@ pub fn stop() -> i32 {
     let sp = state_path(&c, "submitted", &w.sid);
     let prev = read_json(&sp).unwrap_or_else(|| json!({}));
     let same_head = prev["head"].as_str() == Some(head.as_str());
-    if same_head && prev["state"].as_str() != Some("queued") {
+    // A worker that never started, or died before writing its result, leaves "spawned"
+    // behind. After ten minutes that state no longer means a submit is under way.
+    let stale_spawn = prev["state"].as_str() == Some("spawned") && now() - prev["ts"].as_f64().unwrap_or(0.0) > 600.0;
+    if same_head && prev["state"].as_str() != Some("queued") && !stale_spawn {
         return 0; // this exact HEAD was already handled
     }
     let (n, rf) = if same_head {
@@ -224,7 +227,10 @@ pub fn worker_submit(job_text: &str) -> i32 {
         Err(_) => return 0,
     };
     let t0 = now();
-    let res = Lander::new(&c).submit(&sid, Some(&rf), None, false, 300.0, 3.0);
+    // Wait until the entry lands or bounces. A deferred entry (a dirty main checkout, say) is
+    // retried after 2, 4, 8, 16 and 32 s, so six tries fit well inside ten minutes. Without the
+    // wait, a deferral at the end of a session would sit in the queue with nobody to retry it.
+    let res = Lander::new(&c).submit(&sid, Some(&rf), None, true, 600.0, 3.0);
     log(&c, json!({"event": "result", "sid": sid, "ref": rf, "head": head, "duration_s": now() - t0, "result": res}));
     let sp = state_path(&c, "submitted", &sid);
     let prev = read_json(&sp).unwrap_or_else(|| json!({}));
@@ -246,11 +252,49 @@ pub fn worker_submit(job_text: &str) -> i32 {
 
 // ------------------------------------------------------------------ UserPromptSubmit
 
+/// The session id of a linked worktree, read from its files with no git process.
+fn sid_without_git(cwd: &str) -> Option<String> {
+    let dotgit = std::fs::read_to_string(pj(cwd, ".git")).ok()?; // a linked worktree has a .git file
+    let gitdir = dotgit.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim().to_string();
+    let gitdir = if std::path::Path::new(&gitdir).is_absolute() { gitdir } else { pj(cwd, &gitdir) };
+    let head = std::fs::read_to_string(pj(&gitdir, "HEAD")).ok()?;
+    head.trim().strip_prefix("ref: refs/heads/s/").map(|s| s.to_string()).filter(|s| sid_ok(s))
+}
+
+/// True when there is certainly no bounce to show. Nearly every prompt takes this path, so it
+/// reads two small files and starts no git process. Anything it cannot read falls through to
+/// the full check, so it can only skip, never wrongly show.
+fn quiet_without_git(cwd: &str) -> bool {
+    let main = match envs("BERTH_MAIN") {
+        Some(m) => m,
+        None => return false,
+    };
+    let sid = match sid_without_git(cwd) {
+        Some(s) => s,
+        None => return false,
+    };
+    let dotgit = pj(&main, ".git");
+    if !std::path::Path::new(&dotgit).is_dir() {
+        return false;
+    }
+    let bounce = pj(&pj(&pj(&dotgit, "berth"), "bounces"), &format!("{sid}.json"));
+    if !std::path::Path::new(&bounce).exists() {
+        return true;
+    }
+    match read_json(&bounce) {
+        Some(b) => b["resolved"].as_bool() == Some(true) || b["acked"].as_bool() == Some(true),
+        None => false,
+    }
+}
+
 pub fn prompt() -> i32 {
     if !on() {
         return 0;
     }
     let data = stdin_json();
+    if quiet_without_git(&cwd_of(&data)) {
+        return 0;
+    }
     let w = match detect(&cwd_of(&data)) {
         Some(w) => w,
         None => return 0,
