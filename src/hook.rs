@@ -1,10 +1,10 @@
 //! Claude Code hooks. Each one reads the hook's JSON on stdin and does nothing unless the
-//! session was started by `berth start` (BERTH=1) and its cwd is that session's worktree.
+//! session was started by `onelane start` (ONELANE=1) and its cwd is that session's worktree.
 //!
-//!   berth hook stop          Stop: ask for a commit when the tree is dirty, else submit
+//!   onelane hook stop          Stop: ask for a commit when the tree is dirty, else submit
 //!                            the branch to the lander in the background.
-//!   berth hook prompt        UserPromptSubmit: show a bounce to the session that owns it, once.
-//!   berth hook session-end   SessionEnd: remove the worktree once its work has landed.
+//!   onelane hook prompt        UserPromptSubmit: show a bounce to the session that owns it, once.
+//!   onelane hook session-end   SessionEnd: remove the worktree once its work has landed.
 //!
 //! Every hook fails open: an error prints nothing and exits 0.
 
@@ -23,7 +23,7 @@ pub struct Wt {
 }
 
 fn on() -> bool {
-    std::env::var("BERTH").ok().as_deref() == Some("1")
+    std::env::var("ONELANE").ok().as_deref() == Some("1")
 }
 
 fn stdin_json() -> Value {
@@ -45,9 +45,9 @@ fn sid_ok(sid: &str) -> bool {
 }
 
 /// The session worktree at `cwd`, or None. The landing path is active only when all hold:
-///   * BERTH=1, set by `berth start`;
+///   * ONELANE=1, set by `onelane start`;
 ///   * cwd is a linked git worktree;
-///   * when BERTH_SESSION_WT is set, the worktree's top level is that path. This keeps a
+///   * when ONELANE_SESSION_WT is set, the worktree's top level is that path. This keeps a
 ///     subagent's isolated worktree, which inherits the environment, out of the landing path.
 pub fn detect(cwd: &str) -> Option<Wt> {
     if !on() {
@@ -68,17 +68,17 @@ pub fn detect(cwd: &str) -> Option<Wt> {
     if ckey(l[0]) == ckey(l[1]) {
         return None; // the main checkout
     }
-    if let Some(want) = envs("BERTH_SESSION_WT") {
+    if let Some(want) = envs("ONELANE_SESSION_WT") {
         if ckey(&want) != ckey(l[2]) {
             return None; // some other worktree
         }
     }
     let head = l.get(3).copied().unwrap_or("");
-    let sid = head.strip_prefix("refs/heads/s/").map(|x| x.to_string()).or_else(|| envs("BERTH_SESSION_ID"))?;
+    let sid = head.strip_prefix("refs/heads/s/").map(|x| x.to_string()).or_else(|| envs("ONELANE_SESSION_ID"))?;
     if !sid_ok(&sid) {
         return None;
     }
-    let main = envs("BERTH_MAIN").map(|m| canon(&m)).unwrap_or_else(|| parent(&canon(l[1])));
+    let main = envs("ONELANE_MAIN").map(|m| canon(&m)).unwrap_or_else(|| parent(&canon(l[1])));
     Some(Wt { wt: canon(l[2]), main, sid, branch: head.strip_prefix("refs/heads/").unwrap_or(head).to_string() })
 }
 
@@ -132,7 +132,7 @@ pub fn stop() -> i32 {
     if !lines.is_empty() {
         if data["stop_hook_active"].as_bool() == Some(true) {
             // Already blocked once this turn and still dirty: don't loop. The next Stop blocks again.
-            eprintln!("[berth] {} file(s) still uncommitted in {}; not blocking again this turn", lines.len(), w.wt);
+            eprintln!("[onelane] {} file(s) still uncommitted in {}; not blocking again this turn", lines.len(), w.wt);
             return 0;
         }
         let list: Vec<String> = lines.iter().take(10).map(|l| format!("  {l}")).collect();
@@ -198,7 +198,7 @@ pub fn stop() -> i32 {
         let o = git_in(&w.wt, &["update-ref", &format!("refs/heads/{rf}"), &head]);
         if !o.ok() {
             log(&c, json!({"event": "update-ref-failed", "sid": w.sid, "ref": rf, "error": o.err()}));
-            eprintln!("[berth] update-ref {rf} failed; nothing submitted");
+            eprintln!("[onelane] update-ref {rf} failed; nothing submitted");
             return 0;
         }
     }
@@ -207,7 +207,7 @@ pub fn stop() -> i32 {
     // cwd is the main checkout, so the worker never pins the session worktree open.
     let pid = spawn_detached(&["hook".to_string(), "worker-submit".to_string(), job.to_string()], &w.main);
     log(&c, json!({"event": "spawned", "job": job, "worker_pid": pid}));
-    eprintln!("[berth] submitted {rf} ({} commit(s)) in the background", pending.len());
+    eprintln!("[onelane] submitted {rf} ({} commit(s)) in the background", pending.len());
     0
 }
 
@@ -265,7 +265,7 @@ fn sid_without_git(cwd: &str) -> Option<String> {
 /// reads two small files and starts no git process. Anything it cannot read falls through to
 /// the full check, so it can only skip, never wrongly show.
 fn quiet_without_git(cwd: &str) -> bool {
-    let main = match envs("BERTH_MAIN") {
+    let main = match envs("ONELANE_MAIN") {
         Some(m) => m,
         None => return false,
     };
@@ -277,7 +277,7 @@ fn quiet_without_git(cwd: &str) -> bool {
     if !std::path::Path::new(&dotgit).is_dir() {
         return false;
     }
-    let bounce = pj(&pj(&pj(&dotgit, "berth"), "bounces"), &format!("{sid}.json"));
+    let bounce = pj(&pj(&pj(&dotgit, "onelane"), "bounces"), &format!("{sid}.json"));
     if !std::path::Path::new(&bounce).exists() {
         return true;
     }
@@ -337,7 +337,7 @@ pub fn prompt() -> i32 {
     let fix = bounce["fix"].as_str().map(|f| format!("Lander's fix: {}\n\n", head_chars(f, 400))).unwrap_or_default();
     let ctx = format!(
         "LANDING BOUNCE: your submission {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n{}\
-         Trunk moved after you branched. Fix it in this worktree ({}):\n  berth wt sync\n  \
+         Trunk moved after you branched. Fix it in this worktree ({}):\n  onelane wt sync\n  \
          # resolve each file listed above, then: git add <file> && git rebase --continue\n  \
          # (a gate failure, as opposed to a conflict: fix the failure and commit)\n\
          Then end your turn: the Stop hook resubmits the rebased branch.\n\
@@ -378,7 +378,7 @@ pub fn session_end() -> i32 {
     };
     // Only the session that owns the worktree may retire it. A nested claude inherits this
     // session's environment, and its SessionEnd must not remove the worktree its parent is using.
-    if let Some(owner) = envs("BERTH_CLAUDE_SESSION_ID") {
+    if let Some(owner) = envs("ONELANE_CLAUDE_SESSION_ID") {
         if data["session_id"].as_str() != Some(owner.as_str()) {
             log(&c, json!({"event": "kept", "sid": w.sid, "why": "not_owner", "reason": why}));
             return 0;

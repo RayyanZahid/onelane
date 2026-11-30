@@ -1,13 +1,13 @@
-//! `berth start`: open a Claude Code session in its own worktree.
+//! `onelane start`: open a Claude Code session in its own worktree.
 //!
-//!   berth start [--full] [--session <uuid>] [--repo <main>] [claude args...]
+//!   onelane start [--full] [--session <uuid>] [--repo <main>] [claude args...]
 //!
-//! Creates or reuses `<root>/<sid8>`, sets BERTH=1, BERTH_SESSION_WT, BERTH_MAIN,
-//! BERTH_SESSION_ID and BERTH_CLAUDE_SESSION_ID, and starts `claude --session-id <uuid>`
+//! Creates or reuses `<root>/<sid8>`, sets ONELANE=1, ONELANE_SESSION_WT, ONELANE_MAIN,
+//! ONELANE_SESSION_ID and ONELANE_CLAUDE_SESSION_ID, and starts `claude --session-id <uuid>`
 //! in the worktree. When the arguments already carry --session-id or --resume <uuid>,
 //! that uuid names the worktree and nothing is added.
 //!
-//! Rollback: BERTH=0 starts claude in the main checkout, exactly as without berth.
+//! Rollback: ONELANE=0 starts claude in the main checkout, exactly as without onelane.
 
 use crate::config::{Cfg, Over};
 use crate::util::*;
@@ -57,7 +57,7 @@ fn run_claude(cwd: &str, args: &[String], env: &[(&str, String)]) -> i32 {
     match c.status() {
         Ok(st) => st.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("berth: could not start claude: {e}");
+            eprintln!("onelane: could not start claude: {e}");
             127
         }
     }
@@ -87,11 +87,11 @@ pub fn start(argv: &[String]) -> i32 {
     let c = match Cfg::load(&Over { repo, root: None, trunk: None }) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("berth: {e}");
+            eprintln!("onelane: {e}");
             return 1;
         }
     };
-    if std::env::var("BERTH").ok().as_deref() == Some("0") {
+    if std::env::var("ONELANE").ok().as_deref() == Some("0") {
         return run_claude(&c.main, &rest, &[]);
     }
 
@@ -109,14 +109,14 @@ pub fn start(argv: &[String]) -> i32 {
     let pinned = std::path::Path::new(&pj(&c.state_dir(), "trunk")).is_file();
     if !wt::ext_on(&c.main) || !pinned {
         if let Err(e) = wt::init(&c) {
-            eprintln!("berth: {e}");
+            eprintln!("onelane: {e}");
             return 1;
         }
     }
     let res = match wt::create(&c, &session, None, full, Some(std::process::id()), Some(&session), true) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("berth: could not create the worktree: {e}");
+            eprintln!("onelane: could not create the worktree: {e}");
             return 1;
         }
     };
@@ -128,11 +128,11 @@ pub fn start(argv: &[String]) -> i32 {
         args.insert(0, "--session-id".to_string());
     }
     let env = [
-        ("BERTH", "1".to_string()),
-        ("BERTH_SESSION_WT", path.clone()),
-        ("BERTH_MAIN", c.main.clone()),
-        ("BERTH_SESSION_ID", sid),
-        ("BERTH_CLAUDE_SESSION_ID", session),
+        ("ONELANE", "1".to_string()),
+        ("ONELANE_SESSION_WT", path.clone()),
+        ("ONELANE_MAIN", c.main.clone()),
+        ("ONELANE_SESSION_ID", sid),
+        ("ONELANE_CLAUDE_SESSION_ID", session),
     ];
     run_claude(&path, &args, &env)
 }

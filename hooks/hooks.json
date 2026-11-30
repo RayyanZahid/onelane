@@ -1,13 +1,13 @@
 {
   "hooks": {
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "berth hook stop", "timeout": 30 }] }
+      { "hooks": [{ "type": "command", "command": "onelane hook stop", "timeout": 30 }] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "berth hook prompt", "timeout": 10 }] }
+      { "hooks": [{ "type": "command", "command": "onelane hook prompt", "timeout": 10 }] }
     ],
     "SessionEnd": [
-      { "hooks": [{ "type": "command", "command": "berth hook session-end", "timeout": 10 }] }
+      { "hooks": [{ "type": "command", "command": "onelane hook session-end", "timeout": 10 }] }
     ]
   }
 }

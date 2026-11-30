@@ -6,7 +6,7 @@
 //! the main working tree together. `merge --ff-only` is also the compare-and-swap:
 //! if someone committed in the main checkout meanwhile, the lander recomputes.
 //!
-//! State lives under the common git dir, in `<main>/.git/berth/`:
+//! State lives under the common git dir, in `<main>/.git/onelane/`:
 //! `entries/<sid>/<n>.json`, `bounces/<sid>.json`, `lander.lock`, `STOP`,
 //! `daemon.json`, `timings.jsonl`.
 //!
@@ -163,7 +163,7 @@ impl<'a> Lander<'a> {
         };
         let full = format!("refs/heads/{wip}");
         if self.rev(&full).as_deref() != Some(head) {
-            let o = self.g(&["update-ref", "-m", &format!("berth submit {sid}/{n}"), &full, head]);
+            let o = self.g(&["update-ref", "-m", &format!("onelane submit {sid}/{n}"), &full, head]);
             if !o.ok() {
                 let _ = std::fs::remove_file(self.entry_path(sid, n));
                 return Err(format!("update-ref {full}: {}", o.err()));
@@ -380,7 +380,7 @@ impl<'a> Lander<'a> {
                 ("GIT_AUTHOR_NAME", parts[0].to_string()),
                 ("GIT_AUTHOR_EMAIL", parts[1].to_string()),
                 ("GIT_AUTHOR_DATE", parts[2].to_string()),
-                ("GIT_COMMITTER_NAME", "berth-lander".to_string()),
+                ("GIT_COMMITTER_NAME", "onelane-lander".to_string()),
                 ("GIT_COMMITTER_EMAIL", self.c.email("lander")),
             ];
             let o = git(
@@ -436,11 +436,11 @@ impl<'a> Lander<'a> {
 
         for cmd in &self.c.gate_cmds {
             let env = [
-                ("BERTH_GIT_DIR", self.c.common.clone()),
-                ("BERTH_MAIN", self.c.main.clone()),
-                ("BERTH_BASE", base.to_string()),
-                ("BERTH_CANDIDATE", cand.to_string()),
-                ("BERTH_CHANGED_FILES", changed.join("\n")),
+                ("ONELANE_GIT_DIR", self.c.common.clone()),
+                ("ONELANE_MAIN", self.c.main.clone()),
+                ("ONELANE_BASE", base.to_string()),
+                ("ONELANE_CANDIDATE", cand.to_string()),
+                ("ONELANE_CHANGED_FILES", changed.join("\n")),
             ];
             let (code, out) = shell(cmd, &env, &self.c.main, 600.0);
             if code != 0 {
@@ -659,10 +659,10 @@ impl<'a> Lander<'a> {
     }
 
     fn bounce_fix(&self, sid: &str, reason: &str) -> String {
-        let resubmit = format!("berth lander submit --session {sid}");
+        let resubmit = format!("onelane lander submit --session {sid}");
         if ["conflict", "main_dirty_overlap", "ref_gone", "internal"].contains(&reason) {
             return format!(
-                "in the session worktree: berth wt sync && {resubmit}   (if the rebase stops: resolve, `git rebase --continue`, \
+                "in the session worktree: onelane wt sync && {resubmit}   (if the rebase stops: resolve, `git rebase --continue`, \
                  then resubmit. If it bounces again, trunk moved again: sync again before resubmitting.)"
             );
         }

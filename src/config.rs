@@ -1,6 +1,6 @@
 //! Settings for one repository: where the main checkout is, which branch is trunk,
 //! where session worktrees live, what to link into them and which gates to run.
-//! Order of precedence: command-line flag, environment variable, `.berth.json`, default.
+//! Order of precedence: command-line flag, environment variable, `.onelane.json`, default.
 
 use crate::util::*;
 use serde_json::Value;
@@ -44,12 +44,12 @@ fn fbool(file: &Option<Value>, k: &str) -> Option<bool> {
     file.as_ref()?.get(k)?.as_bool()
 }
 
-/// The main checkout: the flag, else $BERTH_MAIN, else the parent of the common git dir.
+/// The main checkout: the flag, else $ONELANE_MAIN, else the parent of the common git dir.
 pub fn main_checkout(explicit: Option<&str>) -> Res<String> {
     if let Some(p) = explicit {
         return Ok(canon(p));
     }
-    if let Some(p) = envs("BERTH_MAIN") {
+    if let Some(p) = envs("ONELANE_MAIN") {
         return Ok(canon(&p));
     }
     let gd = canon(&git_must(".", &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
@@ -59,21 +59,33 @@ pub fn main_checkout(explicit: Option<&str>) -> Res<String> {
     Ok(parent(&gd))
 }
 
+/// onelane was called berth until 0.3.0, and kept its state in `.git/berth`. Move that folder
+/// to `.git/onelane` the first time 0.3.0 runs in a repository, so queued entries, bounces,
+/// the trunk pin and the record of what each session made carry over.
+fn migrate_old_state(common: &str) {
+    let old = pj(common, "berth");
+    let new = pj(common, "onelane");
+    if std::path::Path::new(&old).is_dir() && !std::path::Path::new(&new).exists() {
+        let _ = std::fs::rename(&old, &new);
+    }
+}
+
 impl Cfg {
     pub fn load(o: &Over) -> Res<Cfg> {
         let main = main_checkout(o.repo.as_deref())?;
         let common = canon(&git_must(&main, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
-        let file = read_json(&pj(&main, ".berth.json"));
+        migrate_old_state(&common);
+        let file = read_json(&pj(&main, ".onelane.json")).or_else(|| read_json(&pj(&main, ".berth.json")));
 
         let trunk = o
             .trunk
             .clone()
-            .or_else(|| envs("BERTH_TRUNK"))
+            .or_else(|| envs("ONELANE_TRUNK"))
             .or_else(|| fstr(&file, "trunk"))
             .or_else(|| {
-                // Pinned by `berth init`. Without the pin, checking out another branch in the main
+                // Pinned by `onelane init`. Without the pin, checking out another branch in the main
                 // checkout would silently make that branch trunk.
-                let t = std::fs::read_to_string(pj(&pj(&common, "berth"), "trunk")).ok()?;
+                let t = std::fs::read_to_string(pj(&pj(&common, "onelane"), "trunk")).ok()?;
                 let t = t.trim().to_string();
                 if t.is_empty() {
                     None
@@ -93,7 +105,7 @@ impl Cfg {
             .unwrap_or_else(|| "main".to_string());
 
         let name = basename(&main);
-        let root = o.root.clone().or_else(|| envs("BERTH_ROOT")).or_else(|| fstr(&file, "root")).unwrap_or_else(|| {
+        let root = o.root.clone().or_else(|| envs("ONELANE_ROOT")).or_else(|| fstr(&file, "root")).unwrap_or_else(|| {
             if cfg!(windows) {
                 // Short on purpose: long paths break checkouts on Windows.
                 format!("{}\\wt\\{}", envs("SystemDrive").unwrap_or_else(|| "C:".to_string()), name)
@@ -105,15 +117,15 @@ impl Cfg {
         let email = git_in(&main, &["config", "user.email"]).text();
         let (user, domain) = match email.split_once('@') {
             Some((u, d)) if !u.is_empty() && !d.is_empty() => (u.to_string(), d.to_string()),
-            _ => ("berth".to_string(), "localhost".to_string()),
+            _ => ("onelane".to_string(), "localhost".to_string()),
         };
         let mut user_name = git_in(&main, &["config", "user.name"]).text();
         if user_name.is_empty() {
-            user_name = "berth".to_string();
+            user_name = "onelane".to_string();
         }
 
         let mut gate_cmds = strs(&file, "gate_cmds").unwrap_or_default();
-        if let Some(c) = envs("BERTH_GATE_CMD") {
+        if let Some(c) = envs("ONELANE_GATE_CMD") {
             gate_cmds.push(c);
         }
 
@@ -128,10 +140,10 @@ impl Cfg {
             link_node_modules: fbool(&file, "link_node_modules").unwrap_or(true),
             gate_cmds,
             secret_scan: fbool(&file, "secret_scan").unwrap_or(true),
-            max_tries: envs("BERTH_MAX_TRIES").and_then(|v| v.parse().ok()).unwrap_or(6),
-            retry_base_s: envs("BERTH_RETRY_BASE_S").and_then(|v| v.parse().ok()).unwrap_or(2.0),
+            max_tries: envs("ONELANE_MAX_TRIES").and_then(|v| v.parse().ok()).unwrap_or(6),
+            retry_base_s: envs("ONELANE_RETRY_BASE_S").and_then(|v| v.parse().ok()).unwrap_or(2.0),
             retry_cap_s: 300.0,
-            batch: envs("BERTH_BATCH").and_then(|v| v.parse().ok()).unwrap_or(1),
+            batch: envs("ONELANE_BATCH").and_then(|v| v.parse().ok()).unwrap_or(1),
             user,
             domain,
             user_name,
@@ -148,7 +160,7 @@ impl Cfg {
     }
 
     pub fn state_dir(&self) -> String {
-        pj(&self.common, "berth")
+        pj(&self.common, "onelane")
     }
 
     pub fn trunk_ref(&self) -> String {

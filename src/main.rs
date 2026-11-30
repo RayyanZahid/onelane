@@ -1,4 +1,4 @@
-//! berth: one git worktree per Claude Code session, and one lander that moves trunk.
+//! onelane: one git worktree per Claude Code session, and one lander that moves trunk.
 //! Every command prints one JSON document.
 
 #![allow(dead_code)]
@@ -18,24 +18,24 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use util::*;
 
-const HELP: &str = "berth: one git worktree per Claude Code session, and one lander that moves trunk
+const HELP: &str = "onelane: one git worktree per Claude Code session, and one lander that moves trunk
 
-  berth init                                   turn on per-worktree git config (once per repository)
-  berth start [--full] [claude args...]        open a Claude Code session in its own worktree
+  onelane init                                   turn on per-worktree git config (once per repository)
+  onelane start [--full] [claude args...]        open a Claude Code session in its own worktree
 
-  berth wt create --session <id> [--base <ref>] [--full] [--pid N] [--no-links]
-  berth wt remove (--session <id> | --path <dir>) [--force] [--force-branch]
-  berth wt list
-  berth wt sweep [--dry-run] [--idle-hours 24] [--submit-unlanded]
-  berth wt sync [--path <dir>]                 rebase a session worktree onto trunk
-  berth wt find \"<words>\" [--limit 20]         which session made a file, and where it is now
+  onelane wt create --session <id> [--base <ref>] [--full] [--pid N] [--no-links]
+  onelane wt remove (--session <id> | --path <dir>) [--force] [--force-branch]
+  onelane wt list
+  onelane wt sweep [--dry-run] [--idle-hours 24] [--submit-unlanded]
+  onelane wt sync [--path <dir>]                 rebase a session worktree onto trunk
+  onelane wt find \"<words>\" [--limit 20]         which session made a file, and where it is now
 
-  berth lander submit --session <id> [--ref <ref>] [--wait] [--timeout 300]
-  berth lander status --session <id>
-  berth lander run [--once]
-  berth lander stop | resume
+  onelane lander submit --session <id> [--ref <ref>] [--wait] [--timeout 300]
+  onelane lander status --session <id>
+  onelane lander run [--once]
+  onelane lander stop | resume
 
-  berth hook stop | prompt | session-end       Claude Code hooks (read JSON on stdin)
+  onelane hook stop | prompt | session-end       Claude Code hooks (read JSON on stdin)
 
 Common flags: --repo <main checkout> --root <worktree root> --trunk <branch>
               --gate-cmd <shell command> (repeatable) --max-tries N --retry-base S --batch N
@@ -176,7 +176,7 @@ fn cmd_wt(argv: &[String]) -> Res<i32> {
             let q = a.pos.join(" ");
             Ok(out(&Value::Array(keep::find(&c, &q, a.num::<usize>("--limit")?.unwrap_or(20)))))
         }
-        _ => Err("usage: berth wt create|remove|list|sweep|sync|find".to_string()),
+        _ => Err("usage: onelane wt create|remove|list|sweep|sync|find".to_string()),
     }
 }
 
@@ -215,7 +215,7 @@ fn cmd_lander(argv: &[String]) -> Res<i32> {
             l.set_stopped(false);
             Ok(out(&json!({"ok": true, "stopped": false})))
         }
-        _ => Err("usage: berth lander submit|status|run|stop|resume".to_string()),
+        _ => Err("usage: onelane lander submit|status|run|stop|resume".to_string()),
     }
 }
 
@@ -237,7 +237,7 @@ fn run(argv: &[String]) -> Res<i32> {
     let rest = if argv.is_empty() { argv } else { &argv[1..] };
     match cmd {
         "version" | "--version" | "-V" => {
-            println!("berth {}", env!("CARGO_PKG_VERSION"));
+            println!("onelane {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
         "init" => {

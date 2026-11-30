@@ -1,8 +1,8 @@
-# Installing berth with an agent
+# Installing onelane with an agent
 
 This file is a checklist for a coding agent such as Claude Code. To use it, give your agent this prompt.
 
-> Install berth by following AGENT-INSTALL.md in https://github.com/RayyanZahid/berth. Work through it step by step and ask me at every step marked Ask.
+> Install onelane by following AGENT-INSTALL.md in https://github.com/RayyanZahid/onelane. Work through it step by step and ask me at every step marked Ask.
 
 The rest of this file is written to the agent.
 
@@ -16,7 +16,7 @@ At a step marked **Ask**, tell the person what you're about to do and wait for t
 
 Never overwrite `~/.claude/settings.json`. Back it up and merge into it, as step 7 describes.
 
-Run `berth init` only in the repository the person names in step 6.
+Run `onelane init` only in the repository the person names in step 6.
 
 Run every command in a bash shell. On Windows, use Git Bash, which Claude Code already uses.
 
@@ -30,7 +30,7 @@ gh auth status
 
 Check: git is 2.40 or newer, and `claude` prints a version.
 
-The repository is private, so `gh` must be signed in to a GitHub account that has access to `RayyanZahid/berth`. If `gh` is missing or not signed in, stop and ask the person to install it from https://cli.github.com and run `gh auth login`.
+The repository is private, so `gh` must be signed in to a GitHub account that has access to `RayyanZahid/onelane`. If `gh` is missing or not signed in, stop and ask the person to install it from https://cli.github.com and run `gh auth login`.
 
 ## 2. Pick the binary for this machine
 
@@ -41,11 +41,11 @@ uname -m
 
 | `uname -s` | `uname -m` | file |
 |---|---|---|
-| starts with `MINGW` or `MSYS` | `x86_64` | `berth-windows-x86_64.exe` |
-| `Darwin` | `arm64` | `berth-macos-arm64` |
-| `Linux` | `x86_64` | `berth-linux-x86_64` |
+| starts with `MINGW` or `MSYS` | `x86_64` | `onelane-windows-x86_64.exe` |
+| `Darwin` | `arm64` | `onelane-macos-arm64` |
+| `Linux` | `x86_64` | `onelane-linux-x86_64` |
 
-Check: the machine matches a row. If it doesn't, for example an Intel Mac or an ARM Linux machine, there's no prebuilt binary. If `cargo --version` works, build from source with `cargo install --git https://github.com/RayyanZahid/berth` and continue at step 4's check. Otherwise stop and tell the person.
+Check: the machine matches a row. If it doesn't, for example an Intel Mac or an ARM Linux machine, there's no prebuilt binary. If `cargo --version` works, build from source with `cargo install --git https://github.com/RayyanZahid/onelane` and continue at step 4's check. Otherwise stop and tell the person.
 
 ## 3. Download and verify
 
@@ -54,7 +54,7 @@ Download the binary and the checksum file into a new, empty folder. Replace `<fi
 ```bash
 DL="$(mktemp -d)"
 cd "$DL"
-gh release download --repo RayyanZahid/berth --pattern '<file>' --pattern SHA256SUMS
+gh release download --repo RayyanZahid/onelane --pattern '<file>' --pattern SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing 2>/dev/null || shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
@@ -67,36 +67,36 @@ Put it in `~/.local/bin`, which Claude Code's own installer adds to `PATH`.
 ```bash
 mkdir -p ~/.local/bin
 # Windows
-cp "$DL/berth-windows-x86_64.exe" ~/.local/bin/berth.exe
+cp "$DL/onelane-windows-x86_64.exe" ~/.local/bin/onelane.exe
 # macOS or Linux
-cp "$DL/<file>" ~/.local/bin/berth && chmod +x ~/.local/bin/berth
+cp "$DL/<file>" ~/.local/bin/onelane && chmod +x ~/.local/bin/onelane
 ```
 
 On macOS, clear the download quarantine so the first run isn't blocked.
 
 ```bash
-xattr -d com.apple.quarantine ~/.local/bin/berth 2>/dev/null || true
+xattr -d com.apple.quarantine ~/.local/bin/onelane 2>/dev/null || true
 ```
 
 Check: both commands work and the version is the latest release.
 
 ```bash
-command -v berth
-berth version
+command -v onelane
+onelane version
 ```
 
-If `command -v berth` prints nothing, `~/.local/bin` isn't on `PATH`. Tell the person, and use the full path `~/.local/bin/berth` for the rest of this checklist.
+If `command -v onelane` prints nothing, `~/.local/bin` isn't on `PATH`. Tell the person, and use the full path `~/.local/bin/onelane` for the rest of this checklist.
 
 ## 5. Run the smoke test
 
-This test builds a throwaway repository in a temporary folder, lands one commit through berth and removes the worktree. It touches nothing else.
+This test builds a throwaway repository in a temporary folder, lands one commit through onelane and removes the worktree. It touches nothing else.
 
 ```bash
-B="$(command -v berth || echo ~/.local/bin/berth)"
+B="$(command -v onelane || echo ~/.local/bin/onelane)"
 T="$(cd "$(mktemp -d)" && (pwd -W 2>/dev/null || pwd))"
-export BERTH_ROOT="$T/wt" BERTH_KEPT="$T/kept"
+export ONELANE_ROOT="$T/wt" ONELANE_KEPT="$T/kept"
 git init -q -b main "$T/repo" && cd "$T/repo"
-git config user.email smoke@example.com && git config user.name "berth smoke test"
+git config user.email smoke@example.com && git config user.name "onelane smoke test"
 echo one > a.txt && git add a.txt && git commit -q -m base
 "$B" init
 "$B" wt create --session smoke001
@@ -108,52 +108,52 @@ test -f b.txt && echo "SMOKE LANDED"
 "$B" wt remove --session smoke001
 test ! -e "$T/wt/smoke001" && echo "SMOKE REMOVED"
 cd ~ && rm -rf "$T"
-unset BERTH_ROOT BERTH_KEPT
+unset ONELANE_ROOT ONELANE_KEPT
 ```
 
 Check: the output includes `"state":"landed"`, `SMOKE LANDED` and `SMOKE REMOVED`.
 
 ## 6. Ask: set up the person's repository
 
-Ask the person which repository they want berth in, and which branch is their trunk. Trunk is the branch berth lands work onto, usually `main`.
+Ask the person which repository they want onelane in, and which branch is their trunk. Trunk is the branch onelane lands work onto, usually `main`.
 
 Make sure that repository's main checkout is on its trunk branch with no uncommitted changes, then run this from inside it.
 
 ```bash
 git status --short --branch
-berth init
+onelane init
 ```
 
-Check: `berth init` prints `"ok":true`, and its `trunk` field is the branch the person named. If the trunk is wrong, run `berth init --trunk <branch>` and check again.
+Check: `onelane init` prints `"ok":true`, and its `trunk` field is the branch the person named. If the trunk is wrong, run `onelane init --trunk <branch>` and check again.
 
-`berth init` turns on git's per-worktree config and saves the trunk branch in `.git/berth/trunk`. It doesn't change any tracked file.
+`onelane init` turns on git's per-worktree config and saves the trunk branch in `.git/onelane/trunk`. It doesn't change any tracked file.
 
 ## 7. Ask: register the hooks
 
-berth needs three Claude Code hooks. Show the person the change below and wait for their yes before you write anything.
+onelane needs three Claude Code hooks. Show the person the change below and wait for their yes before you write anything.
 
 First, find the absolute path of the binary. Use it in the hooks, so they work whatever `PATH` the hook process gets.
 
 ```bash
-command -v berth
+command -v onelane
 ```
 
-On Windows, write that path with forward slashes and a drive letter, such as `C:/Users/<name>/.local/bin/berth.exe`. In Git Bash, `cygpath -m "$(command -v berth)"` prints it that way.
+On Windows, write that path with forward slashes and a drive letter, such as `C:/Users/<name>/.local/bin/onelane.exe`. In Git Bash, `cygpath -m "$(command -v onelane)"` prints it that way.
 
 Back up the settings file before you change it.
 
 ```bash
-cp ~/.claude/settings.json ~/.claude/settings.json.before-berth 2>/dev/null || echo "no settings file yet"
+cp ~/.claude/settings.json ~/.claude/settings.json.before-onelane 2>/dev/null || echo "no settings file yet"
 ```
 
-Merge these three entries into the `hooks` object of `~/.claude/settings.json`, with `<berth>` replaced by the absolute path. If an event such as `Stop` already has entries, add berth's entry to that array and keep every existing entry. If the file doesn't exist, create it with only this content.
+Merge these three entries into the `hooks` object of `~/.claude/settings.json`, with `<onelane>` replaced by the absolute path. If an event such as `Stop` already has entries, add onelane's entry to that array and keep every existing entry. If the file doesn't exist, create it with only this content.
 
 ```json
 {
   "hooks": {
-    "Stop": [{ "hooks": [{ "type": "command", "command": "<berth> hook stop" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "<berth> hook prompt" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "<berth> hook session-end" }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "<onelane> hook stop" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "<onelane> hook prompt" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "<onelane> hook session-end" }] }]
   }
 }
 ```
@@ -165,32 +165,32 @@ Check all four of these.
 3. Every hook that was in the backup is still in the file.
 4. Every other key in the backup, such as `permissions` or `model`, is unchanged.
 
-The hooks do nothing in a session that wasn't started with `berth start`, so the person's other sessions behave as before.
+The hooks do nothing in a session that wasn't started with `onelane start`, so the person's other sessions behave as before.
 
 ## 8. Ask: tell the person about the two optional extras
 
 Don't set either one up unless the person asks.
 
-The first is an hourly sweep. A session that crashes never runs its end-of-session hooks, so its committed work waits in its worktree. `berth wt sweep --submit-unlanded`, run every hour from the main checkout, lands that work and removes finished worktrees. On Windows this is a Task Scheduler task, on Linux a cron line, and on macOS a launchd job.
+The first is an hourly sweep. A session that crashes never runs its end-of-session hooks, so its committed work waits in its worktree. `onelane wt sweep --submit-unlanded`, run every hour from the main checkout, lands that work and removes finished worktrees. On Windows this is a Task Scheduler task, on Linux a cron line, and on macOS a launchd job.
 
-The second is about other hooks. If the person already has hooks that write files inside the repository, those files keep a session's worktree dirty, and berth won't remove a dirty worktree. Adding those paths to the repository's `.gitignore` fixes it.
+The second is about other hooks. If the person already has hooks that write files inside the repository, those files keep a session's worktree dirty, and onelane won't remove a dirty worktree. Adding those paths to the repository's `.gitignore` fixes it.
 
 ## 9. Hand over
 
 Tell the person these four things.
 
-- Start a session with `berth start` from inside the repository. Any extra arguments go straight to `claude`.
-- Each session works in its own folder under the worktree root that `berth init` printed. When a turn ends with a clean tree, its commits land on trunk in the main checkout.
-- berth never pushes. They push trunk themselves.
-- The README in the berth repository explains bounces, settings and every command.
+- Start a session with `onelane start` from inside the repository. Any extra arguments go straight to `claude`.
+- Each session works in its own folder under the worktree root that `onelane init` printed. When a turn ends with a clean tree, its commits land on trunk in the main checkout.
+- onelane never pushes. They push trunk themselves.
+- The README in the onelane repository explains bounces, settings and every command.
 
 ## Undo everything
 
-To remove berth from this machine, do these steps in order.
+To remove onelane from this machine, do these steps in order.
 
-1. Restore the settings backup with `cp ~/.claude/settings.json.before-berth ~/.claude/settings.json`. Or delete only the three berth hook entries, if the person changed settings since.
-2. In each repository that used berth, run `berth wt list`. Land or keep any work it shows, then run `berth wt remove --session <id>` for each worktree.
-3. Delete `.git/berth` in that repository once `berth wt list` prints `[]`.
+1. Restore the settings backup with `cp ~/.claude/settings.json.before-onelane ~/.claude/settings.json`. Or delete only the three onelane hook entries, if the person changed settings since.
+2. In each repository that used onelane, run `onelane wt list`. Land or keep any work it shows, then run `onelane wt remove --session <id>` for each worktree.
+3. Delete `.git/onelane` in that repository once `onelane wt list` prints `[]`.
 4. Delete the binary from `~/.local/bin`.
 
 Nothing else on the machine changes. Every landed commit is an ordinary commit on trunk.

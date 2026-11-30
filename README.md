@@ -1,6 +1,6 @@
-# berth
+# onelane
 
-berth gives every Claude Code session its own git worktree and lets one lander move your trunk branch. You can run many sessions against one repository at once, and none of them commits another session's edits.
+onelane gives every Claude Code session its own git worktree and lets one lander move your trunk branch. You can run many sessions against one repository at once, and none of them commits another session's edits.
 
 It is a single Rust binary with no runtime to install. It needs git 2.40 or newer.
 
@@ -8,11 +8,11 @@ It is a single Rust binary with no runtime to install. It needs git 2.40 or newe
 
 Several Claude Code sessions in one checkout share one index, one branch and one git identity. One session's `git add` picks up another session's half-finished edits. Commits land under the wrong message. Two sessions race on `index.lock`.
 
-berth removes the sharing. Each session works in its own worktree on its own branch, with its own author address. When a session ends a turn with a clean tree, a hook submits its commits to the lander. The lander replays them onto trunk, runs the gates and fast-forwards your main checkout.
+onelane removes the sharing. Each session works in its own worktree on its own branch, with its own author address. When a session ends a turn with a clean tree, a hook submits its commits to the lander. The lander replays them onto trunk, runs the gates and fast-forwards your main checkout.
 
 ## Why we built it
 
-Parallel agents need what parallel engineers have always had: a checkout each, and a queue that merges their work one change at a time. Git assumes one writer per working tree. Two Claude Code sessions in one folder break that assumption at once. Instructions in a prompt can't repair it, because the failure happens inside git's shared index, where no session can see what another one staged. The fix has to be structural. berth gives every session its own worktree and identity, and lets exactly one process move trunk.
+Parallel agents need what parallel engineers have always had: a checkout each, and a queue that merges their work one change at a time. Git assumes one writer per working tree. Two Claude Code sessions in one folder break that assumption at once. Instructions in a prompt can't repair it, because the failure happens inside git's shared index, where no session can see what another one staged. The fix has to be structural. onelane gives every session its own worktree and identity, and lets exactly one process move trunk.
 
 ### What kept going wrong
 
@@ -26,7 +26,7 @@ The third was torn config. Several sessions wrote `user.email` and branch settin
 
 We tried rules first. Sessions were told to stage only their own files, never to stash and never to reset in the shared tree. Each rule held until a busy day, because a session can't follow a rule about edits it can't see.
 
-### How berth came about
+### How onelane came about
 
 On 2026-10-17, after reading Anthropic's post about Scion, we built this design as a Python pilot in that repository. Before shipping it we simulated dense overlap. With a shared checkout, 32% of commits swept in someone else's work. With a worktree per session and one lander, none did.
 
@@ -38,13 +38,13 @@ On 2026-11-30 we ported it to Rust as one binary, so friends can use it without 
 
 ### What it doesn't solve
 
-Two sessions that edit the same lines still conflict. berth bounces the second one with the file list and the fix, and a person or an agent resolves it. In our last 30 days, 22% of submissions bounced. 116 were real conflicts, mostly in a few files that several projects edit. 84 came from uncommitted edits in the main checkout, and 1 came from a gate.
+Two sessions that edit the same lines still conflict. onelane bounces the second one with the file list and the fix, and a person or an agent resolves it. In our last 30 days, 22% of submissions bounced. 116 were real conflicts, mostly in a few files that several projects edit. 84 came from uncommitted edits in the main checkout, and 1 came from a gate.
 
-Sweeps were also rarer than they felt. When we checked the month before the pilot, we confirmed one sweep in about 1,000 commits, and we don't know how many our detector missed. So the case for berth rests mostly on how it works. With one writer per worktree, a sweep has nowhere to happen.
+Sweeps were also rarer than they felt. When we checked the month before the pilot, we confirmed one sweep in about 1,000 commits, and we don't know how many our detector missed. So the case for onelane rests mostly on how it works. With one writer per worktree, a sweep has nowhere to happen.
 
 ## How it works
 
-berth has three moving parts. Each session gets a worktree, which is a second working folder that shares the repository's history. The hooks are small commands Claude Code runs when a turn ends, when you send a prompt and when a session exits. The lander is the only process that moves trunk, and it takes one submission at a time.
+onelane has three moving parts. Each session gets a worktree, which is a second working folder that shares the repository's history. The hooks are small commands Claude Code runs when a turn ends, when you send a prompt and when a session exits. The lander is the only process that moves trunk, and it takes one submission at a time.
 
 ### Where everything lives
 
@@ -54,7 +54,7 @@ Sessions never write trunk. Each one commits on its own branch in its own worktr
 flowchart LR
     A["Session A"] -- "edits and commits" --> WA["Worktree A<br/>branch s/aaaa1111"]
     B["Session B"] -- "edits and commits" --> WB["Worktree B<br/>branch s/bbbb2222"]
-    WA -- "Stop hook submits<br/>wip/aaaa1111/1" --> Q[("Queue<br/>.git/berth/entries")]
+    WA -- "Stop hook submits<br/>wip/aaaa1111/1" --> Q[("Queue<br/>.git/onelane/entries")]
     WB -- "Stop hook submits<br/>wip/bbbb2222/1" --> Q
     Q -- "one at a time" --> L["Lander<br/>replays and gates"]
     L -- "merge --ff-only" --> M["Main checkout<br/>on trunk"]
@@ -74,12 +74,12 @@ sequenceDiagram
     actor You
     participant C as Claude Code
     participant WT as Session worktree
-    participant H as berth hooks
+    participant H as onelane hooks
     participant L as Lander
     participant M as Main checkout
 
-    You->>WT: berth start creates worktree and branch s/sid
-    You->>C: berth start opens Claude in the worktree
+    You->>WT: onelane start creates worktree and branch s/sid
+    You->>C: onelane start opens Claude in the worktree
     C->>WT: edits files
     C->>H: Stop, end of turn
     opt tree has uncommitted changes
@@ -95,7 +95,7 @@ sequenceDiagram
         L-->>H: writes bounces/sid.json
         You->>C: next prompt
         H-->>C: shows the bounce and its fix, once
-        C->>WT: berth wt sync, resolves, commits
+        C->>WT: onelane wt sync, resolves, commits
     end
     You->>C: exit
     C->>H: SessionEnd
@@ -135,33 +135,33 @@ When several submissions wait at once and batching is on, the lander replays the
 
 To have your coding agent install it, give it this prompt. It follows [AGENT-INSTALL.md](AGENT-INSTALL.md), a checklist that verifies the download, runs a smoke test and asks you before it touches your settings or a real repository.
 
-> Install berth by following AGENT-INSTALL.md in https://github.com/RayyanZahid/berth. Work through it step by step and ask me at every step marked Ask.
+> Install onelane by following AGENT-INSTALL.md in https://github.com/RayyanZahid/onelane. Work through it step by step and ask me at every step marked Ask.
 
-To install it by hand, download the binary for your system from the Releases page. Rename it to `berth`, or `berth.exe` on Windows, and put it in a folder on your `PATH`.
+To install it by hand, download the binary for your system from the Releases page. Rename it to `onelane`, or `onelane.exe` on Windows, and put it in a folder on your `PATH`.
 
 | system | file |
 |---|---|
-| Windows | `berth-windows-x86_64.exe` |
-| macOS on Apple silicon | `berth-macos-arm64` |
-| Linux | `berth-linux-x86_64` |
+| Windows | `onelane-windows-x86_64.exe` |
+| macOS on Apple silicon | `onelane-macos-arm64` |
+| Linux | `onelane-linux-x86_64` |
 
 On macOS and Linux, make the file executable.
 
 ```
-chmod +x berth
+chmod +x onelane
 ```
 
 The binaries are unsigned. macOS may refuse the first run, and this command clears the block.
 
 ```
-xattr -d com.apple.quarantine berth
+xattr -d com.apple.quarantine onelane
 ```
 
 Windows may show a SmartScreen warning the first time. Choose "More info" and "Run anyway".
 
-Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash berth-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
+Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `berth version`. It prints `berth 0.2.1`.
+Check the install with `onelane version`. It prints `onelane 0.3.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -174,34 +174,34 @@ cargo install --path .
 Run this once in the repository you want to use.
 
 ```
-berth init
+onelane init
 ```
 
-It turns on git's per-worktree config, which berth needs so a session identity never lands in the shared config. It also prints what berth detected: the main checkout, the trunk branch and the folder for worktrees.
+It turns on git's per-worktree config, which onelane needs so a session identity never lands in the shared config. It also prints what onelane detected: the main checkout, the trunk branch and the folder for worktrees.
 
-`berth init` pins trunk to the branch your main checkout is on at that moment and saves it in `.git/berth/trunk`. If you later check out another branch in the main checkout, berth won't treat that branch as trunk. Lands wait instead, and bounce with `main_not_on_trunk` if you don't switch back. To change trunk on purpose, run `berth init --trunk <branch>`.
+`onelane init` pins trunk to the branch your main checkout is on at that moment and saves it in `.git/onelane/trunk`. If you later check out another branch in the main checkout, onelane won't treat that branch as trunk. Lands wait instead, and bounce with `main_not_on_trunk` if you don't switch back. To change trunk on purpose, run `onelane init --trunk <branch>`.
 
 Next, register the three hooks. Add this to `~/.claude/settings.json`, or merge it into the hooks you already have.
 
 ```json
 {
   "hooks": {
-    "Stop": [{ "hooks": [{ "type": "command", "command": "berth hook stop" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "berth hook prompt" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "berth hook session-end" }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "onelane hook stop" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "onelane hook prompt" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "onelane hook session-end" }] }]
   }
 }
 ```
 
-The hooks do nothing in a session you started without berth. This repository also ships the same hooks as a Claude Code plugin in `hooks/hooks.json`. The plugin install path has had no test yet, so the settings file is the sure route.
+The hooks do nothing in a session you started without onelane. This repository also ships the same hooks as a Claude Code plugin in `hooks/hooks.json`. The plugin install path has had no test yet, so the settings file is the sure route.
 
 ## Start a session
 
 ```
-berth start
+onelane start
 ```
 
-That creates a worktree, starts `claude` inside it and sets the environment the hooks look for. Any other argument goes straight to `claude`, so `berth start --model opus` works.
+That creates a worktree, starts `claude` inside it and sets the environment the hooks look for. Any other argument goes straight to `claude`, so `onelane start --model opus` works.
 
 From there you work as usual. The flow goes like this.
 
@@ -225,13 +225,13 @@ Some files are never work. Build output, caches and state that a tool writes bel
 
 A session worktree has exactly one writer, so `git add -A` is safe there when every change belongs together. Use it only after `git status` shows nothing you'd leave out.
 
-When another tool writes state into the worktree, the tree stays dirty and berth keeps the worktree. Add that tool's folder to `.gitignore` once and the problem goes away.
+When another tool writes state into the worktree, the tree stays dirty and onelane keeps the worktree. Add that tool's folder to `.gitignore` once and the problem goes away.
 
 ## What happens when a land fails?
 
-A failed land is called a bounce. The lander writes the reason, the files and the fix to `.git/berth/bounces/<session>.json`. The UserPromptSubmit hook shows that bounce to the session that owns it, once.
+A failed land is called a bounce. The lander writes the reason, the files and the fix to `.git/onelane/bounces/<session>.json`. The UserPromptSubmit hook shows that bounce to the session that owns it, once.
 
-The usual reason is `conflict`, which means trunk changed the same lines. The fix is to run `berth wt sync` in the worktree, resolve the files and end the turn. The Stop hook then submits again.
+The usual reason is `conflict`, which means trunk changed the same lines. The fix is to run `onelane wt sync` in the worktree, resolve the files and end the turn. The Stop hook then submits again.
 
 The reason `main_dirty_overlap` means your main checkout has uncommitted edits to a file the land touches. The lander never overwrites those edits. The background worker the Stop hook started keeps retrying after 2, 4, 8, 16 and 32 seconds, and bounces after the sixth try. The worker keeps going after the session ends, so the land goes through if you commit or undo your edit within about a minute. After the bounce, the hourly sweep below lands it once the main checkout is clean.
 
@@ -245,11 +245,11 @@ Every land passes three checks before trunk moves.
 - No added line may hold a credential. The check matches common token shapes such as AWS keys, GitHub tokens and private key headers.
 - Every gate command you configured must exit 0.
 
-A gate command runs in the main checkout. It receives `BERTH_BASE`, `BERTH_CANDIDATE`, `BERTH_CHANGED_FILES`, `BERTH_GIT_DIR` and `BERTH_MAIN`. The candidate commit exists in the object store and is checked out nowhere, so read files with `git show $BERTH_CANDIDATE:path`.
+A gate command runs in the main checkout. It receives `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`. The candidate commit exists in the object store and is checked out nowhere, so read files with `git show $ONELANE_CANDIDATE:path`.
 
 ## Settings
 
-berth works with no settings. To change a default, add `.berth.json` to the root of your main checkout.
+onelane works with no settings. To change a default, add `.onelane.json` to the root of your main checkout.
 
 ```json
 {
@@ -266,7 +266,7 @@ berth works with no settings. To change a default, add `.berth.json` to the root
 
 | key | default | meaning |
 |---|---|---|
-| `trunk` | the branch pinned by `berth init` | the branch the lander moves |
+| `trunk` | the branch pinned by `onelane init` | the branch the lander moves |
 | `root` | `C:\wt\<repo>` on Windows, `~/wt/<repo>` elsewhere | where session worktrees live |
 | `sparse_exclude` | none | top-level folders to leave out of each worktree |
 | `dir_links` | `.venv` | folders linked from the main checkout into each worktree |
@@ -275,66 +275,76 @@ berth works with no settings. To change a default, add `.berth.json` to the root
 | `gate_cmds` | none | shell commands that must pass before a land |
 | `secret_scan` | true | run the credential check |
 
-These environment variables override the file: `BERTH_TRUNK`, `BERTH_ROOT`, `BERTH_GATE_CMD`, `BERTH_MAX_TRIES`, `BERTH_RETRY_BASE_S` and `BERTH_BATCH`.
+These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S` and `ONELANE_BATCH`.
 
 ## Commands
 
 Every command prints one JSON document. A result with `"ok": false` exits 1.
 
 ```
-berth wt create --session <id>     make or reuse a worktree
-berth wt list                      every session worktree with its state
-berth wt sync                      rebase this worktree onto trunk
-berth wt remove --session <id>     remove a worktree whose work has landed
-berth wt sweep                     remove worktrees of sessions that are gone
-berth wt find "<words>"            which session made a file, and where it is now
+onelane wt create --session <id>     make or reuse a worktree
+onelane wt list                      every session worktree with its state
+onelane wt sync                      rebase this worktree onto trunk
+onelane wt remove --session <id>     remove a worktree whose work has landed
+onelane wt sweep                     remove worktrees of sessions that are gone
+onelane wt find "<words>"            which session made a file, and where it is now
 
-berth lander submit --session <id> [--wait]
-berth lander status --session <id>
-berth lander run [--once]          drain the queue
-berth lander stop                  pause landing; submissions only queue
-berth lander resume
+onelane lander submit --session <id> [--wait]
+onelane lander status --session <id>
+onelane lander run [--once]          drain the queue
+onelane lander stop                  pause landing; submissions only queue
+onelane lander resume
 ```
 
-`berth wt sweep --submit-unlanded` also lands the committed work of a session that crashed. A crashed session never runs its Stop or SessionEnd hook, so nothing else picks that work up. Run the sweep from a scheduler every hour: Task Scheduler on Windows, cron on Linux, launchd on macOS. Run it from the main checkout. A session counts as gone once it has written nothing for 6 hours, so the sweep never touches a live session.
+`onelane wt sweep --submit-unlanded` also lands the committed work of a session that crashed. A crashed session never runs its Stop or SessionEnd hook, so nothing else picks that work up. Run the sweep from a scheduler every hour: Task Scheduler on Windows, cron on Linux, launchd on macOS. Run it from the main checkout. A session counts as gone once it has written nothing for 6 hours, so the sweep never touches a live session.
 
-## What berth protects
+## What onelane protects
 
-Removing a worktree is the risky step, so berth is careful there.
+Removing a worktree is the risky step, so onelane is careful there.
 
 It refuses to remove a worktree with uncommitted changes or with commits that are missing from trunk. The flag `--force` overrides that, and even then the branch stays unless you add `--force-branch`.
 
 It unlinks every junction and symlink before it deletes anything. On Windows, `git worktree remove` follows a junction and empties the folder it points at. That would wipe your shared `.venv` or `node_modules`.
 
-It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `BERTH_NO_KEEP=1` to turn this off.
+It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
 
 The lander never pushes. You push trunk yourself when you choose to.
 
+## Upgrading from berth
+
+onelane was called berth until version 0.3.0. If you installed berth, three things change.
+
+Replace the `berth` binary with `onelane`, and change the three hook commands in `~/.claude/settings.json` from `berth hook ...` to `onelane hook ...`.
+
+Rename any `BERTH_*` environment variables you set to `ONELANE_*`, and rename `.berth.json` to `.onelane.json`. onelane still reads `.berth.json` when `.onelane.json` is missing.
+
+You don't need to move any state. The first time onelane runs in a repository, it moves `.git/berth` to `.git/onelane`, with its queue, bounces and trunk pin.
+
 ## How to turn it off
 
-Start `claude` the normal way, without `berth start`, and the hooks stay silent. Setting `BERTH=0` makes `berth start` open `claude` in the main checkout.
+Start `claude` the normal way, without `onelane start`, and the hooks stay silent. Setting `ONELANE=0` makes `onelane start` open `claude` in the main checkout.
 
-`berth lander stop` pauses all landing. Nothing needs unwinding after that. Every landed commit is an ordinary linear commit on trunk. Unlanded work stays on its `s/<session>` branch and its `wip/<session>/<n>` refs.
+`onelane lander stop` pauses all landing. Nothing needs unwinding after that. Every landed commit is an ordinary linear commit on trunk. Unlanded work stays on its `s/<session>` branch and its `wip/<session>/<n>` refs.
 
 ## Where state lives
 
-All of it sits under `.git/berth/` in the main checkout, so git never sees it as a change.
+All of it sits under `.git/onelane/` in the main checkout, so git never sees it as a change.
 
 | path | holds |
 |---|---|
 | `entries/<session>/<n>.json` | one file per submission |
 | `bounces/<session>.json` | the latest bounce and its history |
-| `worktrees/<session>.json` | what berth knows about each worktree |
+| `worktrees/<session>.json` | what onelane knows about each worktree |
 | `timings.jsonl` | one line per finished submission |
 | `made.jsonl` | what each removed session committed and kept |
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
 
-## Limits in version 0.2
+## Limits in version 0.3
 
 A branch with a merge commit bounces. Rebase it into a straight line first.
 
-`berth start` passes `--resume` through to `claude`, and Claude Code lists transcripts by starting folder. A session started in one worktree therefore shows up only when you resume from that worktree.
+`onelane start` passes `--resume` through to `claude`, and Claude Code lists transcripts by starting folder. A session started in one worktree therefore shows up only when you resume from that worktree.
 
 The credential check is small. Add your own scanner as a gate command if you need wider coverage.
 

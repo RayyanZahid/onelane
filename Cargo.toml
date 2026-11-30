@@ -1,6 +1,6 @@
 [package]
-name = "berth"
-version = "0.2.1"
+name = "onelane"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "One git worktree per Claude Code session, and one lander that moves trunk"

@@ -1,5 +1,5 @@
 //! End-to-end tests. Each one builds a throwaway repository in the temp directory and
-//! drives the real `berth` binary through its command line.
+//! drives the real `onelane` binary through its command line.
 
 use serde_json::Value;
 use std::io::Write;
@@ -39,7 +39,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn setup(name: &str) -> Env {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("berth-{}-{}-{}-{}", name, std::process::id(), n, nanos % 1_000_000));
+    let dir = std::env::temp_dir().join(format!("onelane-{}-{}-{}-{}", name, std::process::id(), n, nanos % 1_000_000));
     let main = dir.join("main");
     std::fs::create_dir_all(&main).unwrap();
     git(&main, &["init", "-q", "-b", "main"]);
@@ -52,23 +52,23 @@ fn setup(name: &str) -> Env {
     git(&main, &["add", "-A"]);
     git(&main, &["commit", "-q", "-m", "base"]);
     let e = Env { root: dir.join("wt"), kept: dir.join("kept"), main, dir };
-    let (code, v) = berth(&e, &["init"]);
+    let (code, v) = onelane(&e, &["init"]);
     assert_eq!(code, 0, "init: {v}");
     e
 }
 
 fn run(e: &Env, cwd: &Path, args: &[&str], extra: &[(&str, &str)], stdin: Option<&str>) -> (i32, String) {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_berth"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_onelane"));
     c.args(args).current_dir(cwd);
-    for k in ["BERTH", "BERTH_MAIN", "BERTH_SESSION_WT", "BERTH_SESSION_ID", "BERTH_CLAUDE_SESSION_ID", "BERTH_TRUNK", "BERTH_GATE_CMD"] {
+    for k in ["ONELANE", "ONELANE_MAIN", "ONELANE_SESSION_WT", "ONELANE_SESSION_ID", "ONELANE_CLAUDE_SESSION_ID", "ONELANE_TRUNK", "ONELANE_GATE_CMD"] {
         c.env_remove(k);
     }
-    c.env("BERTH_ROOT", &e.root).env("BERTH_KEPT", &e.kept);
+    c.env("ONELANE_ROOT", &e.root).env("ONELANE_KEPT", &e.kept);
     for (k, v) in extra {
         c.env(k, v);
     }
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().expect("berth runs");
+    let mut child = c.spawn().expect("onelane runs");
     if let Some(mut si) = child.stdin.take() {
         if let Some(text) = stdin {
             let _ = si.write_all(text.as_bytes());
@@ -78,7 +78,7 @@ fn run(e: &Env, cwd: &Path, args: &[&str], extra: &[(&str, &str)], stdin: Option
     (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string())
 }
 
-fn berth(e: &Env, args: &[&str]) -> (i32, Value) {
+fn onelane(e: &Env, args: &[&str]) -> (i32, Value) {
     let (code, out) = run(e, &e.main, args, &[], None);
     let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("null");
     let v: Value = serde_json::from_str(last).unwrap_or_else(|_| panic!("not JSON from {args:?}: {out}"));
@@ -87,7 +87,7 @@ fn berth(e: &Env, args: &[&str]) -> (i32, Value) {
 
 /// Create a session worktree. Returns (sid, path).
 fn session(e: &Env, id: &str) -> (String, PathBuf) {
-    let (code, v) = berth(e, &["wt", "create", "--session", id]);
+    let (code, v) = onelane(e, &["wt", "create", "--session", id]);
     assert_eq!(code, 0, "create: {v}");
     (v["sid"].as_str().unwrap().to_string(), PathBuf::from(v["path"].as_str().unwrap()))
 }
@@ -102,7 +102,19 @@ fn submit(e: &Env, sid: &str, more: &[&str]) -> (i32, Value) {
     let branch = format!("s/{sid}");
     let mut args = vec!["lander", "submit", "--session", sid, "--ref", &branch, "--wait", "--timeout", "60"];
     args.extend_from_slice(more);
-    berth(e, &args)
+    onelane(e, &args)
+}
+
+#[test]
+fn state_from_before_the_rename_carries_over() {
+    let e = setup("migrate");
+    // A repository set up under the old name has .git/berth and no .git/onelane.
+    let git_dir = e.main.join(".git");
+    std::fs::rename(git_dir.join("onelane"), git_dir.join("berth")).unwrap();
+    let (code, v) = onelane(&e, &["wt", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(git_dir.join("onelane").join("trunk").is_file(), "the trunk pin moved with the folder");
+    assert!(!git_dir.join("berth").exists());
 }
 
 #[test]
@@ -118,7 +130,7 @@ fn a_clean_commit_lands_and_the_worktree_is_removed() {
     assert_eq!(v["state"], "landed", "{v}");
     assert!(e.main.join("b.txt").is_file(), "the main working tree moved with the branch");
 
-    let (code, v) = berth(&e, &["wt", "remove", "--session", &sid]);
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["branch_deleted"], true, "{v}");
     assert!(!path.exists());
@@ -139,10 +151,10 @@ fn a_second_session_is_replayed_onto_moved_trunk() {
     assert_ne!(v2["sha"], v2["head"], "a replayed land makes a new commit");
     assert!(e.main.join("b.txt").is_file() && e.main.join("c.txt").is_file());
     assert_eq!(git(&e.main, &["log", "-1", "--format=%ae"]), "dev+bbbb0002@example.com");
-    assert_eq!(git(&e.main, &["log", "-1", "--format=%cn"]), "berth-lander");
+    assert_eq!(git(&e.main, &["log", "-1", "--format=%cn"]), "onelane-lander");
 
     // The branch is not an ancestor of trunk, yet every patch is on trunk: removal is allowed.
-    let (code, v) = berth(&e, &["wt", "remove", "--session", &s2]);
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &s2]);
     assert_eq!(code, 0, "{v}");
     assert!(!p2.exists());
 }
@@ -164,7 +176,7 @@ fn a_conflict_bounces_and_keeps_the_work() {
     assert!(v2["files"].as_array().unwrap().iter().any(|f| f == "a.txt"), "{v2}");
     assert!(Path::new(v2["bounce_file"].as_str().unwrap()).is_file());
 
-    let (code, v) = berth(&e, &["wt", "remove", "--session", &s2]);
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &s2]);
     assert_eq!(code, 1);
     assert!(v["reason"].as_str().unwrap().starts_with("unlanded"), "{v}");
     assert!(p2.exists());
@@ -195,7 +207,7 @@ fn removal_spares_link_targets_and_keeps_ignored_files() {
     std::fs::create_dir_all(path.join("out")).unwrap();
     std::fs::write(path.join("out").join("report.txt"), "made by the session\n").unwrap();
 
-    let (code, v) = berth(&e, &["wt", "remove", "--session", &sid]);
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
     assert_eq!(code, 0, "{v}");
     assert!(!path.exists());
     assert!(e.main.join(".venv").join("keep.txt").is_file(), "the link's target survived");
@@ -207,7 +219,7 @@ fn a_dirty_worktree_is_not_removed() {
     let e = setup("dirtywt");
     let (sid, path) = session(&e, "ffff0001");
     std::fs::write(path.join("scratch.txt"), "not committed\n").unwrap();
-    let (code, v) = berth(&e, &["wt", "remove", "--session", &sid]);
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
     assert_eq!(code, 1);
     assert!(v["reason"].as_str().unwrap().starts_with("dirty"), "{v}");
     assert!(path.join("scratch.txt").is_file());
@@ -241,17 +253,17 @@ fn stop_holds_the_queue_and_resume_releases_it() {
     let e = setup("stop");
     let (sid, path) = session(&e, "adad0001");
     commit(&path, "b.txt", "hello\n", "add b");
-    berth(&e, &["lander", "stop"]);
+    onelane(&e, &["lander", "stop"]);
     let branch = format!("s/{sid}");
-    let (_, v) = berth(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
     assert_eq!(v["state"], "queued", "{v}");
     assert!(!e.main.join("b.txt").exists());
 
-    berth(&e, &["lander", "resume"]);
+    onelane(&e, &["lander", "resume"]);
     let (code, out) = run(&e, &e.main, &["lander", "run", "--once"], &[], None);
     assert_eq!(code, 0, "{out}");
     assert!(e.main.join("b.txt").is_file());
-    let (_, st) = berth(&e, &["lander", "status", "--session", &sid]);
+    let (_, st) = onelane(&e, &["lander", "status", "--session", &sid]);
     assert_eq!(st[0]["state"], "landed", "{st}");
 }
 
@@ -264,7 +276,7 @@ fn sync_rebases_a_session_onto_trunk() {
     submit(&e, &s1, &[]);
     commit(&p2, "c.txt", "from two\n", "add c");
     let p2s = p2.to_string_lossy().to_string();
-    let (code, v) = berth(&e, &["wt", "sync", "--path", &p2s]);
+    let (code, v) = onelane(&e, &["wt", "sync", "--path", &p2s]);
     assert_eq!(code, 0, "{v}");
     assert!(p2.join("b.txt").is_file(), "the session now has trunk's file");
 }
@@ -288,7 +300,7 @@ fn the_background_worker_retries_a_deferred_land() {
     let (_sid, path) = session(&e, "bcbc0001");
     let ps = path.to_string_lossy().to_string();
     let ms = e.main.to_string_lossy().to_string();
-    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
     let input = serde_json::json!({"cwd": ps}).to_string();
 
     commit(&path, "a.txt", "one\ntwo\nthree\nfour\n", "append to a");
@@ -302,7 +314,7 @@ fn the_background_worker_retries_a_deferred_land() {
     // Wait until the lander has tried once and deferred, then let the person finish their edit.
     let t0 = Instant::now();
     loop {
-        let (_, st) = berth(&e, &["lander", "status", "--session", "bcbc0001"]);
+        let (_, st) = onelane(&e, &["lander", "status", "--session", "bcbc0001"]);
         if st[0]["tries"].as_u64().unwrap_or(0) >= 1 && st[0]["state"] == "queued" {
             assert_eq!(st[0]["reason"], "main_dirty_overlap", "{st}");
             break;
@@ -332,7 +344,7 @@ fn the_sweep_lands_a_dead_session_after_main_is_clean_again() {
 
     // The session is gone (no recent activity), its commit unlanded, trunk unchanged.
     let sweep = |e: &Env| {
-        let (code, out) = run(e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("BERTH_ACTIVE_HOURS", "0")], None);
+        let (code, out) = run(e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
         let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
         (code, v)
     };
@@ -352,13 +364,13 @@ fn a_foreign_branch_in_a_session_worktree_goes_to_a_person() {
     let (_sid, path) = session(&e, "bfbf0001");
     git(&path, &["switch", "-q", "-c", "side"]);
     commit(&path, "s.txt", "side work\n", "side work");
-    let (code, out) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("BERTH_ACTIVE_HOURS", "0")], None);
+    let (code, out) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
     let v: Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(code, 1, "a stranded worktree is reported: {v}");
     assert_eq!(v["needs_human_new"][0], "bfbf0001", "{v}");
     assert!(path.join("s.txt").is_file(), "nothing was removed");
     // Reported once. The next hourly run stays quiet about it.
-    let (code, _) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("BERTH_ACTIVE_HOURS", "0")], None);
+    let (code, _) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
     assert_eq!(code, 0);
 }
 
@@ -375,7 +387,7 @@ fn a_bounce_is_shown_once() {
 
     let ps = p2.to_string_lossy().to_string();
     let ms = e.main.to_string_lossy().to_string();
-    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
     let input = serde_json::json!({"cwd": ps}).to_string();
     let (_, first) = run(&e, &p2, &["hook", "prompt"], &env, Some(&input));
     let v: Value = serde_json::from_str(first.trim()).unwrap_or_else(|_| panic!("not JSON: {first}"));
@@ -387,7 +399,7 @@ fn a_bounce_is_shown_once() {
 
     // The session that did not bounce sees nothing, and never runs git to find that out.
     let p1s = p1.to_string_lossy().to_string();
-    let env1 = [("BERTH", "1"), ("BERTH_SESSION_WT", p1s.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let env1 = [("ONELANE", "1"), ("ONELANE_SESSION_WT", p1s.as_str()), ("ONELANE_MAIN", ms.as_str())];
     let (_, other) = run(&e, &p1, &["hook", "prompt"], &env1, Some(&serde_json::json!({"cwd": p1s}).to_string()));
     assert!(other.trim().is_empty(), "{other}");
 }
@@ -398,7 +410,7 @@ fn the_stop_hook_blocks_dirty_and_submits_clean() {
     let (_sid, path) = session(&e, "afaf0001");
     let ps = path.to_string_lossy().to_string();
     let ms = e.main.to_string_lossy().to_string();
-    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
     let input = serde_json::json!({"cwd": ps}).to_string();
 
     std::fs::write(path.join("h.txt"), "from the hook test\n").unwrap();
@@ -410,7 +422,7 @@ fn the_stop_hook_blocks_dirty_and_submits_clean() {
     assert!(why.contains("h.txt"), "the block names the uncommitted file: {why}");
     assert!(why.contains("one logical change"), "the block carries the commit guidance: {why}");
 
-    // Outside a berth session the hook stays silent.
+    // Outside a onelane session the hook stays silent.
     let (code, out) = run(&e, &path, &["hook", "stop"], &[], Some(&input));
     assert_eq!(code, 0);
     assert!(out.trim().is_empty(), "{out}");
@@ -441,7 +453,7 @@ fn the_stop_hook_blocks_only_once_per_turn() {
     let e = setup("loop");
     let (_sid, path) = session(&e, "caca0001");
     let (ps, ms) = hook_env(&e, &path);
-    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
     std::fs::write(path.join("x.txt"), "uncommitted\n").unwrap();
     let again = serde_json::json!({"cwd": ps, "stop_hook_active": true}).to_string();
     let (code, out) = run(&e, &path, &["hook", "stop"], &env, Some(&again));
@@ -456,10 +468,10 @@ fn session_end_removes_only_the_owners_finished_worktree() {
     let (ps, ms) = hook_env(&e, &p1);
     let env = |owner: &str| -> Vec<(&'static str, String)> {
         vec![
-            ("BERTH", "1".to_string()),
-            ("BERTH_SESSION_WT", ps.clone()),
-            ("BERTH_MAIN", ms.clone()),
-            ("BERTH_CLAUDE_SESSION_ID", owner.to_string()),
+            ("ONELANE", "1".to_string()),
+            ("ONELANE_SESSION_WT", ps.clone()),
+            ("ONELANE_MAIN", ms.clone()),
+            ("ONELANE_CLAUDE_SESSION_ID", owner.to_string()),
         ]
     };
     let call = |owner: &'static str, input: Value| {
@@ -499,9 +511,9 @@ fn session_end_removes_only_the_owners_finished_worktree() {
 fn create_refuses_without_per_worktree_config() {
     let e = setup("noext");
     git(&e.main, &["config", "extensions.worktreeConfig", "false"]);
-    let (code, v) = berth(&e, &["wt", "create", "--session", "cccc9999"]);
+    let (code, v) = onelane(&e, &["wt", "create", "--session", "cccc9999"]);
     assert_eq!(code, 1);
-    assert!(v["reason"].as_str().unwrap().contains("berth init"), "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("onelane init"), "{v}");
     assert!(git(&e.main, &["config", "--get-all", "user.email"]).lines().count() == 1, "no session identity reached the shared config");
 }
 
@@ -522,7 +534,7 @@ fn parallel_creates_leave_the_shared_config_untouched() {
     });
     let after = std::fs::read(&config).unwrap();
     assert_eq!(String::from_utf8_lossy(&before), String::from_utf8_lossy(&after), "the shared .git/config changed");
-    let (_, list) = berth(&e, &["wt", "list"]);
+    let (_, list) = onelane(&e, &["wt", "list"]);
     assert_eq!(list.as_array().unwrap().len(), 5, "{list}");
 }
 
@@ -531,12 +543,12 @@ fn submitting_the_same_head_twice_queues_it_once() {
     let e = setup("idem");
     let (sid, path) = session(&e, "cece0001");
     commit(&path, "b.txt", "hello\n", "add b");
-    berth(&e, &["lander", "stop"]);
+    onelane(&e, &["lander", "stop"]);
     let branch = format!("s/{sid}");
-    let (_, a) = berth(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
-    let (_, b) = berth(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
+    let (_, a) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
+    let (_, b) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
     assert_eq!(a["entry_id"], b["entry_id"], "{a} {b}");
-    let (_, st) = berth(&e, &["lander", "status", "--session", &sid]);
+    let (_, st) = onelane(&e, &["lander", "status", "--session", &sid]);
     assert_eq!(st.as_array().unwrap().len(), 1, "{st}");
 }
 
@@ -548,17 +560,17 @@ fn a_bad_entry_in_a_batch_bounces_alone() {
     commit(&p1, "good.txt", "fine\n", "good change");
     let key = format!("aws_key = \"{}{}\"\n", "AKIA", "ABCDEFGHIJKLMNOP");
     commit(&p2, "bad.txt", &key, "bad change");
-    berth(&e, &["lander", "stop"]);
+    onelane(&e, &["lander", "stop"]);
     for s in [&s1, &s2] {
         let branch = format!("s/{s}");
-        let (_, v) = berth(&e, &["lander", "submit", "--session", s, "--ref", &branch]);
+        let (_, v) = onelane(&e, &["lander", "submit", "--session", s, "--ref", &branch]);
         assert_eq!(v["state"], "queued", "{v}");
     }
-    berth(&e, &["lander", "resume"]);
+    onelane(&e, &["lander", "resume"]);
     let (code, out) = run(&e, &e.main, &["lander", "run", "--once", "--batch", "2"], &[], None);
     assert_eq!(code, 0, "{out}");
-    let (_, a) = berth(&e, &["lander", "status", "--session", &s1]);
-    let (_, b) = berth(&e, &["lander", "status", "--session", &s2]);
+    let (_, a) = onelane(&e, &["lander", "status", "--session", &s1]);
+    let (_, b) = onelane(&e, &["lander", "status", "--session", &s2]);
     assert_eq!(a[0]["state"], "landed", "{a}");
     assert_eq!(b[0]["state"], "bounced", "{b}");
     assert_eq!(b[0]["reason"], "gate_failed", "{b}");
@@ -570,7 +582,7 @@ fn a_session_with_recent_commits_is_alive_whatever_its_launcher_pid_says() {
     let e = setup("alive");
     // A pid that is certainly gone. A session resumed into another worktree keeps working
     // there while that worktree's recorded launcher is long dead.
-    let (code, v) = berth(&e, &["wt", "create", "--session", "d0d00001", "--pid", "4000000"]);
+    let (code, v) = onelane(&e, &["wt", "create", "--session", "d0d00001", "--pid", "4000000"]);
     assert_eq!(code, 0, "{v}");
     let path = PathBuf::from(v["path"].as_str().unwrap());
     commit(&path, "w.txt", "fresh work\n", "fresh work");

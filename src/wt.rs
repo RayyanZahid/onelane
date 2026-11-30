@@ -176,8 +176,8 @@ fn ensure_ext(c: &Cfg) -> Res<()> {
     if ext_on(&c.main) {
         return Ok(());
     }
-    Err("extensions.worktreeConfig is off: run `berth init` once in this repository. \
-         berth refuses to write a session identity into the shared git config."
+    Err("extensions.worktreeConfig is off: run `onelane init` once in this repository. \
+         onelane refuses to write a session identity into the shared git config."
         .to_string())
 }
 
@@ -187,8 +187,8 @@ pub fn init(c: &Cfg) -> Res<Value> {
         git_must(&c.main, &["config", "extensions.worktreeConfig", "true"])?;
     }
     std::fs::create_dir_all(c.state_dir()).map_err(es)?;
-    // Pin trunk. c.trunk is already the pinned value unless a flag, BERTH_TRUNK or
-    // .berth.json says otherwise, so running init again changes nothing by accident.
+    // Pin trunk. c.trunk is already the pinned value unless a flag, ONELANE_TRUNK or
+    // .onelane.json says otherwise, so running init again changes nothing by accident.
     if !git_in(&c.main, &["rev-parse", "--verify", "-q", &c.trunk_ref()]).ok() {
         return Err(format!("trunk branch {} does not exist; pass --trunk <branch>", c.trunk));
     }
@@ -275,7 +275,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
         for rel in &c.file_links {
             let src = pj(&c.main, rel);
             let dst = pj(&path, rel);
-            // A hard link fails across volumes. The session then reads the file from $BERTH_MAIN.
+            // A hard link fails across volumes. The session then reads the file from $ONELANE_MAIN.
             if Path::new(&src).is_file() && std::fs::symlink_metadata(&dst).is_err() && std::fs::hard_link(&src, &dst).is_ok() {
                 made.push(rel.clone());
             }
@@ -369,7 +369,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     let wt_root = parent(&path);
     let mut kept: Option<Value> = None;
     let mut recorded = false;
-    if is_dir && envs("BERTH_NO_KEEP").as_deref() != Some("1") {
+    if is_dir && envs("ONELANE_NO_KEEP").as_deref() != Some("1") {
         match keep::keep_ignored(&path, &sid, &wt_root) {
             Ok(k) => kept = Some(k),
             Err(e) => {
@@ -463,7 +463,7 @@ fn row(c: &Cfg, path: &str, branch: Option<&str>, meta: Option<&Value>, is_regis
     let pid = meta["pid"].as_u64();
     let mut alive: Option<bool> = pid.map(|p| pid_alive(p as u32));
     let last = if st.exists { last_activity(&path) } else { None };
-    let window_h = envs("BERTH_ACTIVE_HOURS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(ACTIVE_HOURS);
+    let window_h = envs("ONELANE_ACTIVE_HOURS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(ACTIVE_HOURS);
     if alive != Some(true) {
         if let Some(l) = last {
             if now() - l < window_h * 3600.0 {

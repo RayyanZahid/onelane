@@ -6,7 +6,7 @@
 //!   1. `keep_ignored` copies every ignored file that cannot be rebuilt into
 //!      `<kept root>/<sid>/` with a manifest. Rebuildable trees and anything that looks
 //!      like a credential are skipped. A failed copy stops the removal.
-//!   2. `record` appends one line per session to `<git common dir>/berth/made.jsonl`:
+//!   2. `record` appends one line per session to `<git common dir>/onelane/made.jsonl`:
 //!      the session's first ask, every file it committed and where its kept files went.
 
 use crate::config::Cfg;
@@ -56,7 +56,7 @@ fn is_link(path: &str) -> bool {
 }
 
 pub fn kept_root(wt_root: &str) -> String {
-    if let Some(e) = envs("BERTH_KEPT") {
+    if let Some(e) = envs("ONELANE_KEPT") {
         return norm(&e);
     }
     let r = norm(wt_root);
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn project_names_match_claude_code() {
         assert_eq!(super::project_name(r"C:\Users\me\Documents\Sandbox VR"), "C--Users-me-Documents-Sandbox-VR");
-        assert_eq!(super::project_name(r"C:\berth-test\wt\70cfa541"), "C--berth-test-wt-70cfa541");
+        assert_eq!(super::project_name(r"C:\onelane-test\wt\70cfa541"), "C--onelane-test-wt-70cfa541");
         assert_eq!(super::project_name("/home/me/wt/my.app_v2/abcd1234"), "-home-me-wt-my-app-v2-abcd1234");
     }
 }

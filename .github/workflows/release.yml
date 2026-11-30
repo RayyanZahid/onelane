@@ -13,14 +13,14 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin: berth
-            asset: berth-linux-x86_64
+            bin: onelane
+            asset: onelane-linux-x86_64
           - os: windows-latest
-            bin: berth.exe
-            asset: berth-windows-x86_64.exe
+            bin: onelane.exe
+            asset: onelane-windows-x86_64.exe
           - os: macos-latest
-            bin: berth
-            asset: berth-macos-arm64
+            bin: onelane
+            asset: onelane-macos-arm64
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -48,6 +48,6 @@ jobs:
       - name: Publish SHA256SUMS
         run: |
           mkdir dl && cd dl
-          gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'berth-*'
-          sha256sum berth-* | tee SHA256SUMS
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'onelane-*'
+          sha256sum onelane-* | tee SHA256SUMS
           gh release upload "$TAG" SHA256SUMS --repo "${{ github.repository }}" --clobber

@@ -135,7 +135,7 @@ pub struct G<'a> {
     pub input: Option<&'a [u8]>,
 }
 
-/// Run git with every inherited GIT_* variable removed. berth runs from hooks, where
+/// Run git with every inherited GIT_* variable removed. onelane runs from hooks, where
 /// GIT_DIR or GIT_INDEX_FILE may point at a session worktree and would make
 /// `git -C <main>` act on the wrong repository.
 pub fn git(args: &[&str], g: &G) -> Out {
