@@ -334,8 +334,9 @@ pub fn prompt() -> i32 {
     };
     let reason = bounce["reason"].as_str().unwrap_or("unknown");
     let detail = bounce["detail"].as_str().map(|d| format!(" ({})", head_chars(d, 300))).unwrap_or_default();
+    let fix = bounce["fix"].as_str().map(|f| format!("Lander's fix: {}\n\n", head_chars(f, 400))).unwrap_or_default();
     let ctx = format!(
-        "LANDING BOUNCE: your submission {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n\
+        "LANDING BOUNCE: your submission {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n{}\
          Trunk moved after you branched. Fix it in this worktree ({}):\n  berth wt sync\n  \
          # resolve each file listed above, then: git add <file> && git rebase --continue\n  \
          # (a gate failure, as opposed to a conflict: fix the failure and commit)\n\
@@ -346,6 +347,7 @@ pub fn prompt() -> i32 {
         reason,
         detail,
         file_list,
+        fix,
         w.wt,
         c.trunk
     );

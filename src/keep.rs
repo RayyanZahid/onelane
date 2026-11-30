@@ -18,10 +18,16 @@ const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 // Trees anyone can rebuild, or that hold credentials. Matched against every path segment.
-const SKIP_DIRS: [&str; 16] = [
+const SKIP_DIRS: [&str; 17] = [
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    "dist", "target", ".next", ".turbo", ".cache", "sessions", "tokens", "worktrees",
+    "dist", "target", ".next", ".turbo", ".cache", "sessions", "tokens", "worktrees", ".playwright-mcp",
 ];
+
+/// A folder never worth keeping. Browser profiles hold cookies and logins, so a
+/// `_pw_userdata*` profile is skipped whatever its suffix.
+fn skip_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name) || name.starts_with("_pw_userdata")
+}
 
 fn skip_file(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -39,7 +45,7 @@ fn skipped(rel: &str) -> bool {
         Some(x) => x,
         None => return true,
     };
-    if dirs.iter().any(|p| SKIP_DIRS.contains(p)) {
+    if dirs.iter().any(|p| skip_dir(p)) {
         return true;
     }
     skip_file(last)
@@ -70,7 +76,7 @@ fn walk_files(top: &str, base: &str, out: &mut Vec<String>) {
         }
         let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
         if is_dir {
-            if !SKIP_DIRS.contains(&name.as_str()) {
+            if !skip_dir(&name) {
                 walk_files(&full, base, out);
             }
         } else if let Ok(rel) = Path::new(&full).strip_prefix(base) {

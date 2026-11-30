@@ -377,6 +377,7 @@ fn a_bounce_is_shown_once() {
     let v: Value = serde_json::from_str(first.trim()).unwrap_or_else(|_| panic!("not JSON: {first}"));
     let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(ctx.contains("LANDING BOUNCE") && ctx.contains("a.txt"), "{ctx}");
+    assert!(ctx.contains("Lander's fix:"), "the lander's own fix line is passed on: {ctx}");
     let (_, second) = run(&e, &p2, &["hook", "prompt"], &env, Some(&input));
     assert!(second.trim().is_empty(), "the same bounce is not shown twice: {second}");
 
@@ -422,4 +423,152 @@ fn the_stop_hook_blocks_dirty_and_submits_clean() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(e.main.join("h.txt").is_file(), "the background worker landed the commit");
+}
+
+// ------------------------------------------------------------------ incident tests
+// Each one is ported from the original suite, where it guards a real past failure.
+
+fn hook_env(e: &Env, wt: &Path) -> (String, String) {
+    (wt.to_string_lossy().to_string(), e.main.to_string_lossy().to_string())
+}
+
+#[test]
+fn the_stop_hook_blocks_only_once_per_turn() {
+    let e = setup("loop");
+    let (_sid, path) = session(&e, "caca0001");
+    let (ps, ms) = hook_env(&e, &path);
+    let env = [("BERTH", "1"), ("BERTH_SESSION_WT", ps.as_str()), ("BERTH_MAIN", ms.as_str())];
+    std::fs::write(path.join("x.txt"), "uncommitted\n").unwrap();
+    let again = serde_json::json!({"cwd": ps, "stop_hook_active": true}).to_string();
+    let (code, out) = run(&e, &path, &["hook", "stop"], &env, Some(&again));
+    assert_eq!(code, 0);
+    assert!(out.trim().is_empty(), "a second block in the same turn would loop forever: {out}");
+}
+
+#[test]
+fn session_end_removes_only_the_owners_finished_worktree() {
+    let e = setup("owner");
+    let (_s1, p1) = session(&e, "cbcb0001");
+    let (ps, ms) = hook_env(&e, &p1);
+    let env = |owner: &'static str| {
+        vec![("BERTH", "1"), ("BERTH_SESSION_WT", ps.clone()), ("BERTH_MAIN", ms.clone()), ("BERTH_CLAUDE_SESSION_ID", owner.to_string())]
+    };
+    let call = |owner: &'static str, input: Value| {
+        let pairs = env(owner);
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        run(&e, &p1, &["hook", "session-end"], &refs, Some(&input.to_string()))
+    };
+    let wait_gone = |p: &Path, secs: u64| {
+        let t0 = Instant::now();
+        while p.exists() && t0.elapsed() < Duration::from_secs(secs) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+
+    // A nested claude inherits the parent's environment. Its exit must not remove the parent's worktree.
+    call("parent-id", serde_json::json!({"cwd": ps, "session_id": "child-id", "reason": "other"}));
+    // /clear and /resume keep the same process running in this folder.
+    call("parent-id", serde_json::json!({"cwd": ps, "session_id": "parent-id", "reason": "clear"}));
+    call("parent-id", serde_json::json!({"cwd": ps, "session_id": "parent-id", "reason": "resume"}));
+    wait_gone(&p1, 8);
+    assert!(p1.exists(), "none of those may remove the worktree");
+
+    // Unlanded work keeps the worktree, even for the owner.
+    commit(&p1, "u.txt", "not landed\n", "unlanded work");
+    call("parent-id", serde_json::json!({"cwd": ps, "session_id": "parent-id", "reason": "other"}));
+    wait_gone(&p1, 8);
+    assert!(p1.exists(), "unlanded work keeps the worktree");
+
+    // Landed and clean: the owner's exit removes it, after the worker's short wait.
+    submit(&e, "cbcb0001", &[]);
+    call("parent-id", serde_json::json!({"cwd": ps, "session_id": "parent-id", "reason": "other"}));
+    wait_gone(&p1, 30);
+    assert!(!p1.exists(), "the owner's exit removed its landed worktree");
+}
+
+#[test]
+fn create_refuses_without_per_worktree_config() {
+    let e = setup("noext");
+    git(&e.main, &["config", "extensions.worktreeConfig", "false"]);
+    let (code, v) = berth(&e, &["wt", "create", "--session", "cccc9999"]);
+    assert_eq!(code, 1);
+    assert!(v["reason"].as_str().unwrap().contains("berth init"), "{v}");
+    assert!(git(&e.main, &["config", "--get-all", "user.email"]).lines().count() == 1, "no session identity reached the shared config");
+}
+
+#[test]
+fn parallel_creates_leave_the_shared_config_untouched() {
+    let e = setup("parallel");
+    let config = e.main.join(".git").join("config");
+    let before = std::fs::read(&config).unwrap();
+    std::thread::scope(|s| {
+        for i in 0..5 {
+            let e = &e;
+            s.spawn(move || {
+                let id = format!("cdcd000{i}");
+                let (code, out) = run(e, &e.main, &["wt", "create", "--session", &id], &[], None);
+                assert_eq!(code, 0, "{out}");
+            });
+        }
+    });
+    let after = std::fs::read(&config).unwrap();
+    assert_eq!(String::from_utf8_lossy(&before), String::from_utf8_lossy(&after), "the shared .git/config changed");
+    let (_, list) = berth(&e, &["wt", "list"]);
+    assert_eq!(list.as_array().unwrap().len(), 5, "{list}");
+}
+
+#[test]
+fn submitting_the_same_head_twice_queues_it_once() {
+    let e = setup("idem");
+    let (sid, path) = session(&e, "cece0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+    berth(&e, &["lander", "stop"]);
+    let branch = format!("s/{sid}");
+    let (_, a) = berth(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
+    let (_, b) = berth(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]);
+    assert_eq!(a["entry_id"], b["entry_id"], "{a} {b}");
+    let (_, st) = berth(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(st.as_array().unwrap().len(), 1, "{st}");
+}
+
+#[test]
+fn a_bad_entry_in_a_batch_bounces_alone() {
+    let e = setup("batch");
+    let (s1, p1) = session(&e, "cfcf0001");
+    let (s2, p2) = session(&e, "cfcf0002");
+    commit(&p1, "good.txt", "fine\n", "good change");
+    let key = format!("aws_key = \"{}{}\"\n", "AKIA", "ABCDEFGHIJKLMNOP");
+    commit(&p2, "bad.txt", &key, "bad change");
+    berth(&e, &["lander", "stop"]);
+    for s in [&s1, &s2] {
+        let branch = format!("s/{s}");
+        let (_, v) = berth(&e, &["lander", "submit", "--session", s, "--ref", &branch]);
+        assert_eq!(v["state"], "queued", "{v}");
+    }
+    berth(&e, &["lander", "resume"]);
+    let (code, out) = run(&e, &e.main, &["lander", "run", "--once", "--batch", "2"], &[], None);
+    assert_eq!(code, 0, "{out}");
+    let (_, a) = berth(&e, &["lander", "status", "--session", &s1]);
+    let (_, b) = berth(&e, &["lander", "status", "--session", &s2]);
+    assert_eq!(a[0]["state"], "landed", "{a}");
+    assert_eq!(b[0]["state"], "bounced", "{b}");
+    assert_eq!(b[0]["reason"], "gate_failed", "{b}");
+    assert!(e.main.join("good.txt").is_file() && !e.main.join("bad.txt").exists());
+}
+
+#[test]
+fn a_session_with_recent_commits_is_alive_whatever_its_launcher_pid_says() {
+    let e = setup("alive");
+    // A pid that is certainly gone. A session resumed into another worktree keeps working
+    // there while that worktree's recorded launcher is long dead.
+    let (code, v) = berth(&e, &["wt", "create", "--session", "d0d00001", "--pid", "4000000"]);
+    assert_eq!(code, 0, "{v}");
+    let path = PathBuf::from(v["path"].as_str().unwrap());
+    commit(&path, "w.txt", "fresh work\n", "fresh work");
+    let (code, out) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[], None);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["kept"][0]["why"], "session alive", "{v}");
+    assert!(e.main.join("w.txt").exists() == false, "a live session's branch is not landed for it");
+    assert!(path.exists());
 }
