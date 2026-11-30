@@ -10,6 +10,137 @@ Several Claude Code sessions in one checkout share one index, one branch and one
 
 berth removes the sharing. Each session works in its own worktree on its own branch, with its own author address. When a session ends a turn with a clean tree, a hook submits its commits to the lander. The lander replays them onto trunk, runs the gates and fast-forwards your main checkout.
 
+## How it works
+
+berth has three moving parts. Each session gets a worktree, which is a second working folder that shares the repository's history. The hooks are small commands Claude Code runs when a turn ends, when you send a prompt and when a session exits. The lander is the only process that moves trunk, and it takes one submission at a time.
+
+### Where everything lives
+
+Sessions never touch trunk or the main checkout. They commit on their own branch and hand a pointer to the lander, which writes trunk and updates the files in the main checkout together.
+
+```mermaid
+flowchart LR
+    subgraph S["Claude Code sessions"]
+        direction TB
+        A["Session A"]
+        B["Session B"]
+    end
+
+    subgraph W["Worktrees under the berth root"]
+        direction TB
+        WA["wt/aaaa1111<br/>branch s/aaaa1111<br/>author you+aaaa1111@..."]
+        WB["wt/bbbb2222<br/>branch s/bbbb2222<br/>author you+bbbb2222@..."]
+    end
+
+    subgraph G[".git/berth (shared state)"]
+        direction TB
+        Q[("entries/<br/>the queue")]
+        BO[("bounces/<br/>failed lands")]
+        LK{{"lander.lock<br/>one lander at a time"}}
+    end
+
+    L["Lander<br/>replay, gate, fast-forward"]
+    M["Main checkout<br/>on trunk"]
+
+    A -- "edits and commits" --> WA
+    B -- "edits and commits" --> WB
+    WA -- "Stop hook: wip/aaaa1111/1" --> Q
+    WB -- "Stop hook: wip/bbbb2222/1" --> Q
+    Q --> L
+    LK -. "held while draining" .- L
+    L -- "merge --ff-only" --> M
+    L -- "on failure" --> BO
+    BO -. "prompt hook shows it once" .-> A
+```
+
+### One session, start to finish
+
+This is the path of a single session, with the hook that runs at each step. The lander runs inside a background worker, so Claude never waits for a land.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor You
+    participant Start as berth start
+    participant WT as Session worktree
+    participant C as Claude Code
+    participant Hook as berth hooks
+    participant L as Lander
+    participant Main as Main checkout
+
+    You->>Start: berth start
+    Start->>WT: worktree add --no-track -b s/sid
+    Start->>WT: per-worktree identity, link .venv and node_modules
+    Start->>C: claude --session-id, cwd = worktree
+    C->>WT: edit files
+
+    C->>Hook: Stop (end of turn)
+    alt tree has uncommitted changes
+        Hook-->>C: block, with the commit rules
+        C->>WT: git add, git commit (one logical change each)
+        C->>Hook: Stop again
+    end
+    Hook->>Hook: git cherry trunk HEAD finds unlanded commits
+    Hook->>WT: update-ref wip/sid/n
+    Hook-)L: background worker: lander submit
+    Hook-->>C: done, turn ends
+
+    L->>L: replay, run the gates
+    alt land succeeds
+        L->>Main: merge --ff-only, files and branch move together
+    else land bounces
+        L->>L: write bounces/sid.json
+        You->>C: next prompt
+        C->>Hook: UserPromptSubmit
+        Hook-->>C: show the bounce and its fix, once
+        C->>WT: berth wt sync, resolve, commit
+    end
+
+    You->>C: exit
+    C->>Hook: SessionEnd
+    Hook->>Hook: clean and fully landed?
+    Hook-)WT: background worker after 5 s
+    WT->>WT: keep ignored files, unlink junctions, remove worktree, delete branch
+```
+
+### How the lander decides
+
+Every submission ends in one of two states. It lands, or it bounces with a reason. A deferred submission stays in the queue and tries again after a wait that doubles each time, starting at 2 seconds and capped at 5 minutes.
+
+```mermaid
+flowchart TD
+    IN(["Submission: wip/sid/n"]) --> GONE{"Commit still<br/>exists?"}
+    GONE -- no --> B1[["Bounce: ref_gone"]]
+    GONE -- yes --> ANC{"Already on<br/>trunk?"}
+    ANC -- yes --> OK
+    ANC -- no --> REPLAY["Replay each commit onto trunk<br/>with git merge-tree, no checkout"]
+    REPLAY --> CONF{"Textual<br/>conflict?"}
+    CONF -- yes --> B2[["Bounce: conflict<br/>lists the files"]]
+    CONF -- no --> GATES["Gates on the candidate<br/>1. no conflict markers<br/>2. no credentials in added lines<br/>3. every gate command exits 0"]
+    GATES --> GOK{"All pass?"}
+    GOK -- no --> B3[["Bounce: gate_failed"]]
+    GOK -- yes --> FF["git merge --ff-only<br/>in the main checkout"]
+    FF --> RES{"Result"}
+    RES -- "fast-forwarded" --> OK(["Landed<br/>delete wip ref, clear old bounce"])
+    RES -- "trunk moved meanwhile" --> CAS{"Third try?"}
+    CAS -- no --> REPLAY
+    CAS -- yes --> DEF
+    RES -- "uncommitted edits in main<br/>overlap the land" --> DEF["Defer: stay queued,<br/>wait 2 s, 4 s, 8 s ... 300 s"]
+    RES -- "main checkout off trunk<br/>or git busy" --> DEF
+    DEF --> MAX{"Sixth try?"}
+    MAX -- no --> IN
+    MAX -- yes --> B4[["Bounce: main_dirty_overlap,<br/>main_busy or trunk_kept_moving"]]
+
+    classDef bounce fill:#fde2e1,stroke:#c0392b,color:#5c1a14
+    classDef landed fill:#dff3e4,stroke:#2e8b57,color:#123d24
+    classDef defer fill:#fff4d6,stroke:#b8860b,color:#4d3800
+    class B1,B2,B3,B4 bounce
+    class OK landed
+    class DEF defer
+```
+
+When several submissions wait at once and batching is on, the lander replays them as one group and gates once. If the group fails, it retries each submission alone, so a bad one bounces by itself.
+
 ## Install
 
 Download the binary for your system from the Releases page. Rename it to `berth`, or `berth.exe` on Windows, and put it in a folder on your `PATH`.
@@ -81,6 +212,22 @@ From there you work as usual. The flow goes like this.
 3. The lander replays the commits onto trunk with `git merge-tree`, which needs no checkout. It then runs the gates.
 4. The lander advances your main checkout with `git merge --ff-only`. The branch and the files on disk move together.
 5. When the session ends and all its work has landed, the SessionEnd hook removes the worktree.
+
+## How should a session commit?
+
+The lander lands commits as they are, so their shape is what your trunk history looks like. When a tree is dirty, the Stop hook shows Claude these rules, and they apply to you too.
+
+Each commit should hold one logical change. A bug fix, a refactor and a new feature are three commits, even when one session made all of them. When changes are mixed, stage them in groups with `git add <paths>` and commit each group. Keep a formatting pass in its own commit, so a reviewer can skip it.
+
+The subject line says what changed and the body says why. "Retry the upload on a 503" is a subject. "The storage API returns 503 during deploys and the old code gave up" is the body. Someone reading the log a month later needs the why, and the diff never holds it.
+
+Every commit should leave the code working. A branch with three commits can land as three steps, and `git bisect` stops on each one later.
+
+Some files are never work. Build output, caches and state that a tool writes belong in `.gitignore`, committed on their own so the reason is clear. Credentials never go in a commit. The lander refuses a land that adds one, but a refused land still means the secret sat in a commit on the session branch.
+
+A session worktree has exactly one writer, so `git add -A` is safe there when every change belongs together. Use it only after `git status` shows nothing you'd leave out.
+
+When another tool writes state into the worktree, the tree stays dirty and berth keeps the worktree. Add that tool's folder to `.gitignore` once and the problem goes away.
 
 ## What happens when a land fails?
 

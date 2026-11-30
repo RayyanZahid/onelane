@@ -283,6 +283,9 @@ fn the_stop_hook_blocks_dirty_and_submits_clean() {
     assert_eq!(code, 0);
     let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
     assert_eq!(v["decision"], "block", "{v}");
+    let why = v["reason"].as_str().unwrap();
+    assert!(why.contains("h.txt"), "the block names the uncommitted file: {why}");
+    assert!(why.contains("one logical change"), "the block carries the commit guidance: {why}");
 
     // Outside a berth session the hook stays silent.
     let (code, out) = run(&e, &path, &["hook", "stop"], &[], Some(&input));

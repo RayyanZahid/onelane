@@ -139,10 +139,18 @@ pub fn stop() -> i32 {
         let more = if lines.len() > 10 { format!("\n  ... and {} more", lines.len() - 10) } else { String::new() };
         let reason = format!(
             "UNCOMMITTED CHANGES ({} files) in session worktree {} (branch {}).\n\n\
-             This worktree has exactly one writer (this session), so stage everything and commit with a message that says why:\n  \
-             git add -A && git commit -m \"<what changed and why>\"\n\n\
-             Several commits are fine; each logical unit can be its own. When the tree is clean, the next Stop submits the \
-             branch to the lander in the background. Do not push, and do not commit in the main checkout.\n\n{}{}",
+             Commit them before you stop. This session is the only writer in this worktree, so every change below is yours.\n\n\
+             Make each commit one logical change:\n\
+             - If the changes serve different purposes, split them: `git add <paths>` for one change, commit, then the next.\n\
+             - Write the subject as what changed, and use the body for why. A reader should not need the diff to know the reason.\n\
+             - Keep a refactor apart from a behaviour change, and a formatting pass apart from both.\n\
+             - Each commit should leave the code working, because the lander may land them one at a time.\n\n\
+             Leave out what is not work:\n\
+             - Generated output, caches and state a tool wrote: add the path to .gitignore and commit that on its own.\n\
+             - Credentials, keys and tokens: never commit them. The lander refuses a land that adds one.\n\n\
+             When every change belongs together: git add -A && git commit -m \"<what changed>\" -m \"<why>\"\n\n\
+             When the tree is clean, the next Stop submits the branch to the lander in the background. \
+             Do not push, and do not commit in the main checkout.\n\n{}{}",
             lines.len(),
             w.wt,
             w.branch,
