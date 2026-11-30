@@ -10,6 +10,38 @@ Several Claude Code sessions in one checkout share one index, one branch and one
 
 berth removes the sharing. Each session works in its own worktree on its own branch, with its own author address. When a session ends a turn with a clean tree, a hook submits its commits to the lander. The lander replays them onto trunk, runs the gates and fast-forwards your main checkout.
 
+## Why we built it
+
+Parallel agents need what parallel engineers have always had: a checkout each, and a queue that merges their work one change at a time. Git assumes one writer per working tree. Two Claude Code sessions in one folder break that assumption at once. Instructions in a prompt can't repair it, because the failure happens inside git's shared index, where no session can see what another one staged. The fix has to be structural. berth gives every session its own worktree and identity, and lets exactly one process move trunk.
+
+### What kept going wrong
+
+We ran about 119 Claude Code sessions a month in our main repository, often several at the same moment, all in one checkout. They shared one index, one branch and one git identity, and three failures kept coming back.
+
+The first was the sweep. One session ran `git add -A` and committed another session's half-finished edits under its own message.
+
+The second was the wrong-branch commit. One session switched the shared checkout to another branch, and the next session committed there without knowing.
+
+The third was torn config. Several sessions wrote `user.email` and branch settings into the shared `.git/config` at once and corrupted it, on 2026-08-12 among other days.
+
+We tried rules first. Sessions were told to stage only their own files, never to stash and never to reset in the shared tree. Each rule held until a busy day, because a session can't follow a rule about edits it can't see.
+
+### How berth came about
+
+On 2026-10-17, after reading Anthropic's post about Scion, we built this design as a Python pilot in that repository. Before shipping it we simulated dense overlap. With a shared checkout, 32% of commits swept in someone else's work. With a worktree per session and one lander, none did.
+
+The first nine days ran 167 sessions and 316 lands, with a median land of 1.75 seconds and no sweeps. Those days also found the failures the safety rules in this README now guard against. A session resumed into another session's worktree, and the cleanup removed the folder under it. `git worktree remove` followed a directory junction and emptied the shared `node_modules`. A clean worktree was deleted with its ignored output inside, and that output was lost. Each of these has a test in this repository.
+
+Over the 30 days to 2026-11-30, the pilot ran 545 sessions and made 713 lands from 913 submissions. The lander's own work took a median of 0.78 seconds a land, and a submission waited a median of 3.2 seconds in the queue.
+
+On 2026-11-30 we ported it to Rust as one binary, so friends can use it without our setup. A line-by-line audit against the original found six places where the port relied on a scheduler we run and a friend wouldn't. Those are fixed, and each has a test. CI on Windows then caught one more bug, where the Stop hook waited for its own background worker. That one is fixed and tested too.
+
+### What it doesn't solve
+
+Two sessions that edit the same lines still conflict. berth bounces the second one with the file list and the fix, and a person or an agent resolves it. In our last 30 days, 22% of submissions bounced. 116 were real conflicts, mostly in a few files that several projects edit. 84 came from uncommitted edits in the main checkout, and 1 came from a gate.
+
+Sweeps were also rarer than they felt. When we checked the month before the pilot, we confirmed one sweep in about 1,000 commits, and we don't know how many our detector missed. So the case for berth rests mostly on how it works. With one writer per worktree, a sweep has nowhere to happen.
+
 ## How it works
 
 berth has three moving parts. Each session gets a worktree, which is a second working folder that shares the repository's history. The hooks are small commands Claude Code runs when a turn ends, when you send a prompt and when a session exits. The lander is the only process that moves trunk, and it takes one submission at a time.
@@ -101,7 +133,11 @@ When several submissions wait at once and batching is on, the lander replays the
 
 ## Install
 
-Download the binary for your system from the Releases page. Rename it to `berth`, or `berth.exe` on Windows, and put it in a folder on your `PATH`.
+To have your coding agent install it, give it this prompt. It follows [AGENT-INSTALL.md](AGENT-INSTALL.md), a checklist that verifies the download, runs a smoke test and asks you before it touches your settings or a real repository.
+
+> Install berth by following AGENT-INSTALL.md in https://github.com/RayyanZahid/berth. Work through it step by step and ask me at every step marked Ask.
+
+To install it by hand, download the binary for your system from the Releases page. Rename it to `berth`, or `berth.exe` on Windows, and put it in a folder on your `PATH`.
 
 | system | file |
 |---|---|
