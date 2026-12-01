@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.3.0`.
+Check the install with `onelane version`. It prints `onelane 0.4.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -345,6 +345,16 @@ Replace the `berth` binary with `onelane`, and change the three hook commands in
 Rename any `BERTH_*` environment variables you set to `ONELANE_*`, and rename `.berth.json` to `.onelane.json`. onelane still reads `.berth.json` when `.onelane.json` is missing.
 
 You don't need to move any state. The first time onelane runs in a repository, it moves `.git/berth` to `.git/onelane`, with its queue, bounces and trunk pin.
+
+## Upgrading to 0.4
+
+Three things change in 0.4.
+
+Gate commands run in a checkout of the candidate instead of the main checkout. See the gates section above.
+
+`.env` is copied into each new worktree instead of hard-linked. Before, one session's edit to `.env` changed it in main and in every other session at once. Worktrees made before 0.4 keep their link. If you want the old shared file, set `"file_links": [".env"]` and `"copy_files": []`.
+
+There are three more hooks to register: `post-tool`, and the optional `worktree-create` and `worktree-remove`. See "Set up a repository".
 
 ## How to turn it off
 
