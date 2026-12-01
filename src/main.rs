@@ -35,7 +35,8 @@ const HELP: &str = "onelane: one git worktree per Claude Code session, and one l
   onelane lander run [--once]
   onelane lander stop | resume
 
-  onelane hook stop | prompt | session-end       Claude Code hooks (read JSON on stdin)
+  onelane hook stop | prompt | post-tool | session-end | worktree-create | worktree-remove
+                                                 Claude Code hooks (read JSON on stdin)
 
 Common flags: --repo <main checkout> --root <worktree root> --trunk <branch>
               --gate-cmd <shell command> (repeatable) --max-tries N --retry-base S --batch N
@@ -225,7 +226,11 @@ fn cmd_hook(argv: &[String]) -> i32 {
     match sub {
         "stop" => hook::stop(),
         "prompt" => hook::prompt(),
+        "post-tool" => hook::post_tool(),
         "session-end" => hook::session_end(),
+        // These two replace Claude Code's own worktree handling, so a failure must say so.
+        "worktree-create" => hook::worktree_create(),
+        "worktree-remove" => hook::worktree_remove(),
         "worker-submit" => hook::worker_submit(arg),
         "worker-remove" => hook::worker_remove(arg),
         _ => 0, // a hook never fails a session

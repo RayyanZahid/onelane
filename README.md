@@ -181,19 +181,24 @@ It turns on git's per-worktree config, which onelane needs so a session identity
 
 `onelane init` pins trunk to the branch your main checkout is on at that moment and saves it in `.git/onelane/trunk`. If you later check out another branch in the main checkout, onelane won't treat that branch as trunk. Lands wait instead, and bounce with `main_not_on_trunk` if you don't switch back. To change trunk on purpose, run `onelane init --trunk <branch>`.
 
-Next, register the three hooks. Add this to `~/.claude/settings.json`, or merge it into the hooks you already have.
+Next, register the hooks. Add this to `~/.claude/settings.json`, or merge it into the hooks you already have.
 
 ```json
 {
   "hooks": {
     "Stop": [{ "hooks": [{ "type": "command", "command": "onelane hook stop" }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "onelane hook prompt" }] }],
-    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "onelane hook session-end" }] }]
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "onelane hook post-tool" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "onelane hook session-end" }] }],
+    "WorktreeCreate": [{ "hooks": [{ "type": "command", "command": "onelane hook worktree-create", "timeout": 600 }] }],
+    "WorktreeRemove": [{ "hooks": [{ "type": "command", "command": "onelane hook worktree-remove", "timeout": 330 }] }]
   }
 }
 ```
 
-The hooks do nothing in a session you started without onelane. This repository also ships the same hooks as a Claude Code plugin in `hooks/hooks.json`. The plugin install path has had no test yet, so the settings file is the sure route.
+The first four hooks do nothing in a session you started without onelane. This repository also ships the same hooks as a Claude Code plugin in `hooks/hooks.json`. The plugin install path has had no test yet, so the settings file is the sure route.
+
+The last two are optional, and they act in every repository. Claude Code makes a worktree of its own for a subagent set to `isolation: "worktree"`, for `claude --worktree` and for a background session. Without these hooks, onelane never sees that worktree. Its branch never lands, and in a session it leaves a `.claude/` folder that keeps the Stop hook asking for a commit. With them, onelane makes the worktree instead, as an ordinary session worktree branched from where the caller is. Its commits land through the lander. When Claude Code removes it, onelane lands any committed work first, and keeps the worktree if it holds uncommitted changes. Claude Code keeps a subagent's worktree after the subagent finishes, so the hourly sweep lands and removes those. In a repository where you never ran `onelane init`, the two hooks do what Claude Code would have done itself.
 
 ## Start a session
 
@@ -233,7 +238,7 @@ When another tool writes state into the worktree, the tree stays dirty and onela
 
 ## What happens when a land fails?
 
-A failed land is called a bounce. The lander writes the reason, the files and the fix to `.git/onelane/bounces/<session>.json`. The UserPromptSubmit hook shows that bounce to the session that owns it, once.
+A failed land is called a bounce. The lander writes the reason, the files and the fix to `.git/onelane/bounces/<session>.json`. The session that owns it sees the bounce once, after its next tool call or at your next prompt, whichever comes first. An agent in the middle of a long task learns at once that its last submission bounced.
 
 The usual reason is `conflict`, which means trunk changed the same lines. The fix is to run `onelane wt sync` in the worktree, resolve the files and end the turn. The Stop hook then submits again.
 

@@ -288,6 +288,17 @@ fn quiet_without_git(cwd: &str) -> bool {
 }
 
 pub fn prompt() -> i32 {
+    show_bounce("UserPromptSubmit")
+}
+
+/// PostToolUse: the same bounce, shown after the agent's next tool call. An agent in the middle
+/// of a long task learns its last submission bounced without waiting for the next prompt.
+/// The acknowledgement is shared, so each bounce appears once, by whichever hook fires first.
+pub fn post_tool() -> i32 {
+    show_bounce("PostToolUse")
+}
+
+fn show_bounce(event: &str) -> i32 {
     if !on() {
         return 0;
     }
@@ -352,8 +363,173 @@ pub fn prompt() -> i32 {
         c.trunk
     );
     // Output first, ack second: a hook killed in between shows the bounce again next prompt.
-    println!("{}", json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}));
+    println!("{}", json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}));
     let _ = write_json_atomic(&ack_path, &json!({"entry_id": id, "ts": now()}));
+    0
+}
+
+// ------------------------------------------------------------------ WorktreeCreate / WorktreeRemove
+
+/// The main checkout of the repository at `cwd`.
+fn main_of(cwd: &str) -> Option<String> {
+    let o = git_in(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if !o.ok() {
+        return None;
+    }
+    let gd = canon(&o.text());
+    if basename(&gd) != ".git" {
+        return None;
+    }
+    Some(parent(&gd))
+}
+
+/// A repository where `onelane init` ran: per-worktree config is on and trunk is pinned.
+fn onelane_repo(main: &str) -> Option<Cfg> {
+    let c = Cfg::load(&Over { repo: Some(main.to_string()), root: None, trunk: None }).ok()?;
+    if wt::ext_on(&c.main) && std::path::Path::new(&pj(&c.state_dir(), "trunk")).is_file() {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+fn hex8(parts: &[&str]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325; // FNV-1a
+    for p in parts {
+        for b in p.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
+/// WorktreeCreate: Claude Code asks for a worktree for a subagent with `isolation: "worktree"`,
+/// for `claude --worktree`, or for a background session. In a repository set up for onelane the
+/// worktree is an ordinary onelane session worktree, branched from the caller's HEAD, so its
+/// commits land through the lander like any session's. Elsewhere this does what Claude Code
+/// would have done itself. Prints the path as the last line of stdout; any failure exits 1.
+pub fn worktree_create() -> i32 {
+    let data = stdin_json();
+    let cwd = cwd_of(&data);
+    let name = data["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("worktree").to_string();
+    let main = match main_of(&cwd) {
+        Some(m) => m,
+        None => {
+            eprintln!("onelane: {cwd} is not inside a git checkout with a .git folder");
+            return 1;
+        }
+    };
+    let head = git_in(&cwd, &["rev-parse", "HEAD"]).text();
+    match onelane_repo(&main) {
+        Some(c) => {
+            let claude_sid = data["session_id"].as_str().unwrap_or("").to_string();
+            let sid = hex8(&[&claude_sid, &name, &now_ns().to_string()]);
+            let base = if head.is_empty() { c.trunk.clone() } else { head };
+            let res = match wt::create(&c, &sid, Some(&base), false, None, None, true) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("onelane: could not create a worktree for {name}: {e}");
+                    return 1;
+                }
+            };
+            let path = res["path"].as_str().unwrap_or("").to_string();
+            let mpath = pj(&wt::meta_dir(&c), &format!("{sid}.json"));
+            if let Some(mut meta) = read_json(&mpath) {
+                meta["kind"] = json!("claude-worktree");
+                meta["name"] = json!(name);
+                meta["parent"] = json!(sid_without_git(&cwd));
+                meta["requested_by"] = json!(claude_sid);
+                let _ = write_json_atomic(&mpath, &meta);
+            }
+            log(&c, json!({"event": "worktree-create", "sid": sid, "name": name, "path": path, "base": base}));
+            eprintln!("[onelane] {name}: worktree {path} on branch s/{sid}");
+            println!("{path}");
+            0
+        }
+        None => {
+            // Claude Code's own behaviour: <repo>/.claude/worktrees/<name> on branch worktree-<name>.
+            let top = git_in(&cwd, &["rev-parse", "--show-toplevel"]).text();
+            let top = if top.is_empty() { main.clone() } else { canon(&top) };
+            let path = pj(&pj(&pj(&top, ".claude"), "worktrees"), &name);
+            let branch = format!("worktree-{name}");
+            let exists = git_in(&main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok();
+            let o = if exists {
+                git_in(&main, &["worktree", "add", "-q", &path, &branch])
+            } else {
+                let base = if head.is_empty() { "HEAD".to_string() } else { head };
+                git_in(&main, &["worktree", "add", "-q", "--no-track", "-b", &branch, &path, &base])
+            };
+            if !o.ok() {
+                eprintln!("onelane: git worktree add {path}: {}", o.err());
+                return 1;
+            }
+            println!("{path}");
+            0
+        }
+    }
+}
+
+/// WorktreeRemove: Claude Code is done with a worktree WorktreeCreate made. For an onelane
+/// worktree, committed work is landed first and the worktree is removed only once nothing would
+/// be lost. Uncommitted or unlandable work keeps it on disk and exits 1, so Claude Code reports it.
+pub fn worktree_remove() -> i32 {
+    let data = stdin_json();
+    let path = match data["worktree_path"].as_str().filter(|p| !p.is_empty()) {
+        Some(p) => norm(p),
+        None => return 0,
+    };
+    if !std::path::Path::new(&path).exists() {
+        return 0;
+    }
+    let main = match main_of(&path).or_else(|| main_of(&cwd_of(&data))) {
+        Some(m) => m,
+        None => {
+            eprintln!("onelane: cannot find the repository of {path}");
+            return 1;
+        }
+    };
+    if let Some(c) = onelane_repo(&main) {
+        let rows = wt::list_wt(&c).unwrap_or_default();
+        if let Some(row) = rows.iter().find(|r| r["path"].as_str().map(ckey) == Some(ckey(&path))) {
+            let sid = row["sid"].as_str().unwrap_or("").to_string();
+            let branch = row["branch"].as_str().unwrap_or("").to_string();
+            if row["dirty"].as_bool() == Some(true) {
+                eprintln!("onelane: {path} has uncommitted changes; kept. Commit them, then remove it with `onelane wt remove --session {sid}`.");
+                return 1;
+            }
+            if row["landed"].as_bool() == Some(false) && !branch.is_empty() {
+                let res = Lander::new(&c).submit(&sid, Some(&branch), None, true, 300.0, 3.0);
+                log(&c, json!({"event": "worktree-remove-submit", "sid": sid, "result": res}));
+                if res["state"].as_str() != Some("landed") {
+                    eprintln!(
+                        "onelane: the commits in {path} did not land ({}); kept. See `onelane lander status --session {sid}`.",
+                        res["reason"].as_str().unwrap_or("not landed")
+                    );
+                    return 1;
+                }
+            }
+            return match wt::remove(&c, Some(&sid), Some(&path), false, false) {
+                Ok(v) if v["ok"].as_bool() == Some(true) => 0,
+                Ok(v) => {
+                    eprintln!("onelane: {path} kept: {}", v["reason"].as_str().unwrap_or("refused"));
+                    1
+                }
+                Err(e) => {
+                    eprintln!("onelane: {path} kept: {e}");
+                    1
+                }
+            };
+        }
+    }
+    let o = git_in(&main, &["worktree", "remove", &path]);
+    if !o.ok() {
+        eprintln!("onelane: git worktree remove {path}: {}", o.err());
+        return 1;
+    }
+    let name = basename(&path);
+    let _ = git_in(&main, &["branch", "-d", &format!("worktree-{name}")]); // only if merged
     0
 }
 
