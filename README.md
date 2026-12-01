@@ -243,13 +243,16 @@ The reason `gate_failed` means a gate refused the commit. The detail field says 
 
 ## The gates
 
-Every land passes three checks before trunk moves.
+Every land passes these checks before trunk moves.
 
 - No file may contain merge conflict markers.
 - No added line may hold a credential. The check matches common token shapes such as AWS keys, GitHub tokens and private key headers.
+- In each folder listed in `sequence_dirs`, no two files may start with the same number.
 - Every gate command you configured must exit 0.
 
-A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, links in the same `.venv`, `node_modules` and `.env` a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
+The sequence check is for numbered files such as database migrations. Two sessions that each add `migrations/0004-...sql` under different names merge with no conflict in git, and trunk would end up with two migrations numbered 0004. With `"sequence_dirs": ["migrations"]`, the second one bounces with `gate_failed` and a detail that names the next free number.
+
+A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, gives it the same links and copies a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
 
 Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
 

@@ -434,6 +434,10 @@ impl<'a> Lander<'a> {
             }
         }
 
+        if let Some(why) = self.sequence_clash(cand, &changed) {
+            return Ok((false, why));
+        }
+
         if self.c.gate_cmds.is_empty() {
             return Ok((true, String::new()));
         }
@@ -460,6 +464,46 @@ impl<'a> Lander<'a> {
             self.drop_gate_tree(&dir);
         }
         Ok(verdict)
+    }
+
+    /// Two sessions that each add migration 0004 under different names merge with no conflict,
+    /// and trunk ends up with two files numbered 0004. For each folder in `sequence_dirs`, refuse
+    /// a candidate where a number this submission touched starts more than one file name.
+    fn sequence_clash(&self, cand: &str, changed: &[String]) -> Option<String> {
+        fn number(name: &str) -> &str {
+            let end = name.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(name.len());
+            &name[..end]
+        }
+        for dir in &self.c.sequence_dirs {
+            let d = dir.trim_matches(|ch| ch == '/' || ch == '\\').replace('\\', "/");
+            let ours: Vec<&str> = changed
+                .iter()
+                .filter_map(|f| f.strip_prefix(&format!("{d}/")))
+                .filter(|rest| !rest.contains('/') && !number(rest).is_empty())
+                .collect();
+            if ours.is_empty() {
+                continue;
+            }
+            let listed = self.g(&["-c", "core.quotepath=false", "ls-tree", "--name-only", &format!("{cand}:{d}")]);
+            let names: Vec<String> = listed.raw().lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+            let highest = names.iter().map(|n| number(n)).filter(|n| !n.is_empty()).max_by_key(|n| n.parse::<u64>().unwrap_or(0)).unwrap_or("0");
+            for mine in &ours {
+                let n = number(mine);
+                let same: Vec<&String> = names.iter().filter(|x| number(x) == n).collect();
+                if same.len() > 1 {
+                    let width = n.len();
+                    let next = highest.parse::<u64>().unwrap_or(0) + 1;
+                    let shown: Vec<&str> = same.iter().map(|s| s.as_str()).collect();
+                    return Some(format!(
+                        "sequence number {n} in {d}/ is used by more than one file: {}. \
+                         Another session landed its number first. Rename {mine} to start with {next:0width$}, \
+                         the next free number, and update anything that refers to it.",
+                        shown.join(", ")
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// Where the candidate is checked out for the gate commands: beside the worktree root, so
