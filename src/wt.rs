@@ -256,35 +256,41 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
     }
     git_must(&path, &["reset", "-q", "--hard", "HEAD"])?; // fill the index and the tree
 
-    let mut made: Vec<String> = Vec::new();
-    if links {
-        let mut rels: Vec<String> = c.dir_links.clone();
-        if c.link_node_modules {
-            rels.extend(find_node_modules(c, sparse));
-        }
-        for rel in rels {
-            let src = pj(&c.main, &rel);
-            let dst = pj(&path, &rel);
-            let dst_parent_ok = Path::new(&parent(&dst)).is_dir();
-            if !Path::new(&src).is_dir() || std::fs::symlink_metadata(&dst).is_ok() || !dst_parent_ok {
-                continue;
-            }
-            make_dir_link(&src, &dst)?;
-            made.push(rel);
-        }
-        for rel in &c.file_links {
-            let src = pj(&c.main, rel);
-            let dst = pj(&path, rel);
-            // A hard link fails across volumes. The session then reads the file from $ONELANE_MAIN.
-            if Path::new(&src).is_file() && std::fs::symlink_metadata(&dst).is_err() && std::fs::hard_link(&src, &dst).is_ok() {
-                made.push(rel.clone());
-            }
-        }
-    }
+    let made = if links { link_shared(c, &path, sparse)? } else { Vec::new() };
     let meta = json!({"sid": sid, "path": path, "branch": branch, "base": base, "sparse": sparse, "pid": pid,
                       "claude_session_id": claude_sid, "created": now(), "links": made});
     write_json_atomic(&mpath, &meta)?;
     Ok(json!({"ok": true, "reused": false, "sid": sid, "path": path, "branch": branch, "sparse": sparse, "links": made}))
+}
+
+/// Link the main checkout's dependency folders and shared files into a new worktree at `path`.
+/// Returns the relative paths it linked. Remove the worktree with `find_dir_links` and
+/// `unlink_dir_link` first, because a recursive delete follows a junction into its target.
+pub fn link_shared(c: &Cfg, path: &str, sparse: bool) -> Res<Vec<String>> {
+    let mut made: Vec<String> = Vec::new();
+    let mut rels: Vec<String> = c.dir_links.clone();
+    if c.link_node_modules {
+        rels.extend(find_node_modules(c, sparse));
+    }
+    for rel in rels {
+        let src = pj(&c.main, &rel);
+        let dst = pj(path, &rel);
+        let dst_parent_ok = Path::new(&parent(&dst)).is_dir();
+        if !Path::new(&src).is_dir() || std::fs::symlink_metadata(&dst).is_ok() || !dst_parent_ok {
+            continue;
+        }
+        make_dir_link(&src, &dst)?;
+        made.push(rel);
+    }
+    for rel in &c.file_links {
+        let src = pj(&c.main, rel);
+        let dst = pj(path, rel);
+        // A hard link fails across volumes. The session then reads the file from $ONELANE_MAIN.
+        if Path::new(&src).is_file() && std::fs::symlink_metadata(&dst).is_err() && std::fs::hard_link(&src, &dst).is_ok() {
+            made.push(rel.clone());
+        }
+    }
+    Ok(made)
 }
 
 // ------------------------------------------------------------------ status

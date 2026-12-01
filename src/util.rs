@@ -319,6 +319,12 @@ pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i
         c
     };
     c.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // An inherited GIT_DIR or GIT_INDEX_FILE would point git in the command at another checkout.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            c.env_remove(&k);
+        }
+    }
     for (k, v) in env {
         c.env(k, v);
     }

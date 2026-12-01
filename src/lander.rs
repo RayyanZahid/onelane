@@ -434,20 +434,76 @@ impl<'a> Lander<'a> {
             }
         }
 
+        if self.c.gate_cmds.is_empty() {
+            return Ok((true, String::new()));
+        }
+        // The main checkout still holds the old trunk, so a test run there tests code that already
+        // passed. Check the candidate out into its own worktree and run the gate commands there.
+        let dir = if self.c.gate_on_candidate { self.gate_tree(cand)? } else { self.c.main.clone() };
+        let mut verdict = (true, String::new());
         for cmd in &self.c.gate_cmds {
             let env = [
                 ("ONELANE_GIT_DIR", self.c.common.clone()),
                 ("ONELANE_MAIN", self.c.main.clone()),
+                ("ONELANE_GATE_DIR", dir.clone()),
                 ("ONELANE_BASE", base.to_string()),
                 ("ONELANE_CANDIDATE", cand.to_string()),
                 ("ONELANE_CHANGED_FILES", changed.join("\n")),
             ];
-            let (code, out) = shell(cmd, &env, &self.c.main, 600.0);
+            let (code, out) = shell(cmd, &env, &dir, 600.0);
             if code != 0 {
-                return Ok((false, format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000))));
+                verdict = (false, format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000)));
+                break;
             }
         }
-        Ok((true, String::new()))
+        if self.c.gate_on_candidate {
+            self.drop_gate_tree(&dir);
+        }
+        Ok(verdict)
+    }
+
+    /// Where the candidate is checked out for the gate commands: beside the worktree root, so
+    /// `wt list` and `wt sweep` never mistake it for a session.
+    pub fn gate_dir(&self) -> String {
+        format!("{}.gate", norm(&self.c.root).trim_end_matches(['/', '\\']))
+    }
+
+    /// Check `cand` out, detached, into a fresh gate worktree with the same dependency links a
+    /// session gets. A leftover from a crashed land is removed first.
+    fn gate_tree(&self, cand: &str) -> Res<String> {
+        let dir = self.gate_dir();
+        self.drop_gate_tree(&dir);
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            return Err(format!("the gate worktree {dir} is left from an earlier land and could not be removed"));
+        }
+        let main = &self.c.main;
+        git_must(main, &["worktree", "add", "-q", "--no-checkout", "--detach", &dir, cand])?;
+        // Per-worktree settings before anything reads the tree, as for a session.
+        let _ = git_in(&dir, &["config", "--worktree", "core.fsmonitor", "false"]);
+        let _ = git_in(&dir, &["config", "--worktree", "core.longpaths", "true"]);
+        let filled = git_must(&dir, &["reset", "-q", "--hard", cand]).and_then(|_| crate::wt::link_shared(self.c, &dir, false));
+        if let Err(e) = filled {
+            self.drop_gate_tree(&dir);
+            return Err(format!("could not check out the candidate for the gates: {e}"));
+        }
+        Ok(dir)
+    }
+
+    /// Remove the gate worktree. Links go first, so the delete never reaches into the main
+    /// checkout's node_modules or .venv. If a link will not unlink, nothing is deleted.
+    fn drop_gate_tree(&self, dir: &str) {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            for link in crate::wt::find_dir_links(dir) {
+                if crate::wt::unlink_dir_link(&link).is_err() {
+                    return;
+                }
+            }
+            let _ = git_in(&self.c.main, &["worktree", "remove", "--force", dir]);
+            if std::path::Path::new(dir).is_dir() && crate::wt::find_dir_links(dir).is_empty() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        let _ = git_in(&self.c.main, &["worktree", "prune"]);
     }
 
     // --- advance the main checkout -------------------------------------------------------

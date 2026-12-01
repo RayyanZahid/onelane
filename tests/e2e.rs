@@ -248,6 +248,41 @@ fn a_gate_command_can_refuse_a_land() {
     assert!(v["detail"].as_str().unwrap().contains("exit 3"), "{v}");
 }
 
+/// `git ls-files --error-unmatch b.txt` fails unless b.txt is in the checkout the gate runs in.
+/// b.txt exists only in the candidate, so the gate passes only when it runs on the candidate.
+const SEES_CANDIDATE: &str = "git ls-files --error-unmatch b.txt";
+
+#[test]
+fn gate_commands_run_on_the_candidate() {
+    let e = setup("gatecand");
+    std::fs::create_dir_all(e.main.join(".venv")).unwrap();
+    std::fs::write(e.main.join(".venv").join("keep.txt"), "shared\n").unwrap();
+    let (sid, path) = session(&e, "aeae0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+
+    let (code, v) = submit(&e, &sid, &["--gate-cmd", SEES_CANDIDATE]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["state"], "landed", "{v}");
+    let gate_dir = e.dir.join("wt.gate");
+    assert!(!gate_dir.exists(), "the gate worktree is removed after the land");
+    assert!(e.main.join(".venv").join("keep.txt").is_file(), "removing the gate worktree spared the linked .venv");
+    let listed = git(&e.main, &["worktree", "list"]);
+    assert!(!listed.contains("wt.gate"), "the gate worktree is unregistered: {listed}");
+}
+
+#[test]
+fn gate_on_candidate_can_be_turned_off() {
+    let e = setup("gatemain");
+    let (sid, path) = session(&e, "afaf0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+    let branch = format!("s/{sid}");
+    let args = ["lander", "submit", "--session", &sid, "--ref", &branch, "--wait", "--timeout", "60", "--gate-cmd", SEES_CANDIDATE];
+    let (code, out) = run(&e, &e.main, &args, &[("ONELANE_GATE_ON_CANDIDATE", "0")], None);
+    let v: Value = serde_json::from_str(out.lines().rev().find(|l| !l.trim().is_empty()).unwrap()).unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["reason"], "gate_failed", "in the main checkout the gate sees the old trunk: {v}");
+}
+
 #[test]
 fn stop_holds_the_queue_and_resume_releases_it() {
     let e = setup("stop");

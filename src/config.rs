@@ -21,6 +21,7 @@ pub struct Cfg {
     pub file_links: Vec<String>,
     pub link_node_modules: bool,
     pub gate_cmds: Vec<String>,
+    pub gate_on_candidate: bool,
     pub secret_scan: bool,
     pub max_tries: u32,
     pub retry_base_s: f64,
@@ -139,6 +140,11 @@ impl Cfg {
             file_links: strs(&file, "file_links").unwrap_or_else(|| vec![".env".to_string()]),
             link_node_modules: fbool(&file, "link_node_modules").unwrap_or(true),
             gate_cmds,
+            // Off only for gate commands written for 0.3, which check the candidate out themselves.
+            gate_on_candidate: envs("ONELANE_GATE_ON_CANDIDATE")
+                .map(|v| v != "0")
+                .or_else(|| fbool(&file, "gate_on_candidate"))
+                .unwrap_or(true),
             secret_scan: fbool(&file, "secret_scan").unwrap_or(true),
             max_tries: envs("ONELANE_MAX_TRIES").and_then(|v| v.parse().ok()).unwrap_or(6),
             retry_base_s: envs("ONELANE_RETRY_BASE_S").and_then(|v| v.parse().ok()).unwrap_or(2.0),
