@@ -5,11 +5,12 @@ on:
   pull_request:
 
 jobs:
+  # Windows and macOS need GitHub's machines.
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -17,3 +18,41 @@ jobs:
       - run: git --version && cargo --version
       - run: cargo build
       - run: cargo test -- --test-threads=4
+
+  # Linux runs on our own runners on ic41 (PicosecCI runner-host): the toolchain and target/ stay on
+  # the runner between jobs, and there is room to run the whole suite many times at once.
+  linux:
+    runs-on: [self-hosted, onelane-ic41]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: RayyanZahid/picosecci/actions/rust-toolchain-cached@937130283ad3be057357ca4a9289431e4d61199d
+        with:
+          toolchain: "1.99.0"
+      - name: Keep target/ between jobs on this runner
+        run: |
+          mkdir -p "$RUNNER_TOOL_CACHE/cargo-target/onelane"
+          rm -rf target
+          ln -s "$RUNNER_TOOL_CACHE/cargo-target/onelane" target
+      - run: git --version && cargo --version
+      - run: cargo test -- --test-threads=8
+      # Races between sessions show up only under load. macOS CI once caught one parallel worktree
+      # creates could hit; this runs the end-to-end suite 12 times at once to keep that kind of bug out.
+      - name: Run the end-to-end suite 12 times at once
+        run: |
+          bin=$(cargo test --no-run --message-format=json 2>/dev/null \
+            | python3 -c 'import sys,json
+          for l in sys.stdin:
+              d=json.loads(l)
+              if d.get("executable") and "/e2e-" in d["executable"]: print(d["executable"])')
+          test -n "$bin"
+          mkdir -p "$RUNNER_TEMP/stress"
+          for i in $(seq 1 12); do
+            ( "$bin" --test-threads=4 > "$RUNNER_TEMP/stress/$i.log" 2>&1; echo "exit $?" >> "$RUNNER_TEMP/stress/$i.log" ) &
+          done
+          wait
+          grep -h "test result" "$RUNNER_TEMP"/stress/*.log | sed 's/finished in.*//' | sort | uniq -c
+          if grep -l "exit [1-9]" "$RUNNER_TEMP"/stress/*.log; then
+            grep -h -B2 -A20 "^failures:" "$RUNNER_TEMP"/stress/*.log | head -120
+            exit 1
+          fi
