@@ -628,3 +628,55 @@ fn a_session_with_recent_commits_is_alive_whatever_its_launcher_pid_says() {
     assert!(e.main.join("w.txt").exists() == false, "a live session's branch is not landed for it");
     assert!(path.exists());
 }
+
+#[test]
+fn env_is_copied_into_a_session() {
+    let e = setup("envcopy");
+    std::fs::write(e.main.join(".env"), "PORT=3000\n").unwrap();
+    let (_, path) = session(&e, "baba0001");
+    assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "PORT=3000\n");
+    std::fs::write(path.join(".env"), "PORT=8001\n").unwrap();
+    assert_eq!(std::fs::read_to_string(e.main.join(".env")).unwrap(), "PORT=3000\n", "a session's edit stays in the session");
+}
+
+#[test]
+fn worktreeinclude_copies_untracked_files() {
+    let e = setup("include");
+    std::fs::write(e.main.join(".worktreeinclude"), "*.local\ncerts/\n").unwrap();
+    std::fs::write(e.main.join("app.local"), "secret=1\n").unwrap();
+    std::fs::create_dir_all(e.main.join("certs")).unwrap();
+    std::fs::write(e.main.join("certs").join("dev.pem"), "cert\n").unwrap();
+    std::fs::write(e.main.join("notes.txt"), "not listed\n").unwrap();
+    let (_, path) = session(&e, "baba0002");
+    assert!(path.join("app.local").is_file());
+    assert!(path.join("certs").join("dev.pem").is_file());
+    assert!(!path.join("notes.txt").exists(), "only files .worktreeinclude matches are copied");
+}
+
+#[test]
+fn each_session_gets_its_own_ports() {
+    let e = setup("ports");
+    let (_, v1) = onelane(&e, &["wt", "create", "--session", "baba0003"]);
+    let (_, v2) = onelane(&e, &["wt", "create", "--session", "baba0004"]);
+    let (p1, p2) = (v1["port"].as_u64().unwrap(), v2["port"].as_u64().unwrap());
+    assert!(p1.abs_diff(p2) >= 10, "{p1} and {p2} overlap");
+    let (_, again) = onelane(&e, &["wt", "create", "--session", "baba0003"]);
+    assert_eq!(again["port"].as_u64(), Some(p1), "a reused worktree keeps its port: {again}");
+    let (code, r) = onelane(&e, &["wt", "remove", "--session", "baba0003"]);
+    assert_eq!(code, 0, "{r}");
+    let (_, v3) = onelane(&e, &["wt", "create", "--session", "baba0005"]);
+    assert_eq!(v3["port"].as_u64(), Some(p1), "a removed session's ports are reused: {v3}");
+}
+
+#[test]
+fn setup_commands_run_in_a_new_worktree() {
+    let e = setup("setupcmd");
+    let cfg = serde_json::json!({"setup": ["echo ready> setup-ran.txt", "exit 4", "echo never> never.txt"]});
+    std::fs::write(e.main.join(".onelane.json"), cfg.to_string()).unwrap();
+    let (code, v) = onelane(&e, &["wt", "create", "--session", "baba0006"]);
+    assert_eq!(code, 0, "a failing setup step does not fail the create: {v}");
+    let path = PathBuf::from(v["path"].as_str().unwrap());
+    assert!(path.join("setup-ran.txt").is_file(), "{v}");
+    assert_eq!(v["setup"][1]["exit"], 4, "{v}");
+    assert!(!path.join("never.txt").exists(), "setup stops at the first failure: {v}");
+}

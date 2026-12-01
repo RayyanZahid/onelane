@@ -488,6 +488,7 @@ impl<'a> Lander<'a> {
             self.drop_gate_tree(&dir);
             return Err(format!("could not check out the candidate for the gates: {e}"));
         }
+        crate::wt::copy_in(self.c, &dir);
         Ok(dir)
     }
 

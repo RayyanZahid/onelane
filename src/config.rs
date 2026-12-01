@@ -19,6 +19,11 @@ pub struct Cfg {
     pub sparse_exclude: Vec<String>,
     pub dir_links: Vec<String>,
     pub file_links: Vec<String>,
+    pub copy_files: Vec<String>,
+    pub setup: Vec<String>,
+    pub ports: bool,
+    pub port_base: u32,
+    pub sequence_dirs: Vec<String>,
     pub link_node_modules: bool,
     pub gate_cmds: Vec<String>,
     pub gate_on_candidate: bool,
@@ -137,7 +142,17 @@ impl Cfg {
             root,
             sparse_exclude: strs(&file, "sparse_exclude").unwrap_or_default(),
             dir_links: strs(&file, "dir_links").unwrap_or_else(|| vec![".venv".to_string()]),
-            file_links: strs(&file, "file_links").unwrap_or_else(|| vec![".env".to_string()]),
+            // Until 0.4, .env was hard-linked, so one session's edit changed it in main and in every
+            // other session. It is copied now. List a file under file_links to share it on purpose.
+            file_links: strs(&file, "file_links").unwrap_or_default(),
+            copy_files: strs(&file, "copy_files").unwrap_or_else(|| vec![".env".to_string()]),
+            setup: strs(&file, "setup").unwrap_or_default(),
+            ports: envs("ONELANE_PORTS").map(|v| v != "0").or_else(|| fbool(&file, "ports")).unwrap_or(true),
+            port_base: envs("ONELANE_PORT_BASE")
+                .and_then(|v| v.parse().ok())
+                .or_else(|| file.as_ref().and_then(|f| f.get("port_base")).and_then(|v| v.as_u64()).map(|v| v as u32))
+                .unwrap_or(20000),
+            sequence_dirs: strs(&file, "sequence_dirs").unwrap_or_default(),
             link_node_modules: fbool(&file, "link_node_modules").unwrap_or(true),
             gate_cmds,
             // Off only for gate commands written for 0.3, which check the candidate out themselves.

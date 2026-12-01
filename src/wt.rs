@@ -231,7 +231,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
             meta["claude_session_id"] = json!(x);
         }
         write_json_atomic(&mpath, &meta)?;
-        return Ok(json!({"ok": true, "reused": true, "sid": sid, "path": path, "branch": b, "sparse": meta["sparse"]}));
+        return Ok(json!({"ok": true, "reused": true, "sid": sid, "path": path, "branch": b, "sparse": meta["sparse"], "port": meta["port"]}));
     }
 
     let occupied = std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false);
@@ -251,6 +251,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
     git_must(&path, &["config", "--worktree", "user.name", &c.name(&sid)])?;
     git_must(&path, &["config", "--worktree", "core.fsmonitor", "false"])?;
     git_must(&path, &["config", "--worktree", "core.longpaths", "true"])?;
+    let port = if c.ports { alloc_port(c, &sid) } else { None };
     drop(admin);
 
     let sparse = !full && !c.sparse_exclude.is_empty();
@@ -267,10 +268,114 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
     git_must(&path, &["reset", "-q", "--hard", "HEAD"])?; // fill the index and the tree
 
     let made = if links { link_shared(c, &path, sparse)? } else { Vec::new() };
+    let copied = if links { copy_in(c, &path) } else { Vec::new() };
     let meta = json!({"sid": sid, "path": path, "branch": branch, "base": base, "sparse": sparse, "pid": pid,
-                      "claude_session_id": claude_sid, "created": now(), "links": made});
+                      "claude_session_id": claude_sid, "created": now(), "links": made, "copied": copied, "port": port});
     write_json_atomic(&mpath, &meta)?;
-    Ok(json!({"ok": true, "reused": false, "sid": sid, "path": path, "branch": branch, "sparse": sparse, "links": made}))
+    let setup = run_setup(c, &path, &sid, port);
+    let mut res = json!({"ok": true, "reused": false, "sid": sid, "path": path, "branch": branch, "sparse": sparse,
+                         "links": made, "copied": copied, "port": port});
+    if !setup.is_empty() {
+        res["setup"] = json!(setup);
+    }
+    Ok(res)
+}
+
+/// Copy each file in `copy_files`, and each untracked file the main checkout's `.worktreeinclude`
+/// matches, into the new worktree. A copy belongs to the session, so its edits stay there.
+/// Returns the relative paths copied. A file already in the worktree is left alone.
+pub fn copy_in(c: &Cfg, path: &str) -> Vec<String> {
+    let mut rels: Vec<String> = c.copy_files.clone();
+    let include = pj(&c.main, ".worktreeinclude");
+    if Path::new(&include).is_file() {
+        let from = format!("--exclude-from={include}");
+        let o = git_in(&c.main, &["-c", "core.quotepath=false", "ls-files", "--others", "--ignored", &from, "-z"]);
+        if o.ok() {
+            rels.extend(o.raw().split('\0').filter(|r| !r.is_empty()).map(|r| r.to_string()));
+        }
+    }
+    let mut done: Vec<String> = Vec::new();
+    for rel in rels {
+        if rel.split(['/', '\\']).any(|part| part == ".." || part == ".git") || Path::new(&rel).is_absolute() {
+            continue;
+        }
+        let src = pj(&c.main, &rel);
+        let dst = pj(path, &rel);
+        if !Path::new(&src).is_file() || std::fs::symlink_metadata(&dst).is_ok() || done.contains(&rel) {
+            continue;
+        }
+        // Never write through a link into the main checkout's .venv or node_modules.
+        let mut cur = parent(&dst);
+        let mut through_link = false;
+        while cur.len() > path.len() {
+            if is_link(&cur) {
+                through_link = true;
+                break;
+            }
+            cur = parent(&cur);
+        }
+        if through_link {
+            continue;
+        }
+        if std::fs::create_dir_all(parent(&dst)).is_ok() && std::fs::copy(&src, &dst).is_ok() {
+            done.push(rel);
+        }
+    }
+    done
+}
+
+/// Run each `setup` command in the new worktree. A failure is reported, never fatal: the
+/// worktree is already usable, and the session can rerun the step itself.
+fn run_setup(c: &Cfg, path: &str, sid: &str, port: Option<u32>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for cmd in &c.setup {
+        let env = [
+            ("ONELANE_SESSION_WT", path.to_string()),
+            ("ONELANE_SESSION_ID", sid.to_string()),
+            ("ONELANE_MAIN", c.main.clone()),
+            ("ONELANE_PORT", port.map(|p| p.to_string()).unwrap_or_default()),
+        ];
+        let (code, text) = shell(cmd, &env, path, 600.0);
+        out.push(json!({"cmd": cmd, "exit": code, "output": tail_chars(&text, 1000)}));
+        if code != 0 {
+            break;
+        }
+    }
+    out
+}
+
+const PORTS_PER_SESSION: u32 = 10;
+
+/// Give the session its own block of ten ports, starting at the returned one. Call with the
+/// admin lock held. A block whose session no longer has a worktree is reused.
+fn alloc_port(c: &Cfg, sid: &str) -> Option<u32> {
+    let reg_path = pj(&c.state_dir(), "ports.json");
+    let mut reg = read_json(&reg_path).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    let md = meta_dir(c);
+    let map = reg.as_object_mut()?;
+    map.retain(|k, _| k.as_str() == sid || Path::new(&pj(&md, &format!("{k}.json"))).is_file() || Path::new(&pj(&canon(&c.root), k)).is_dir());
+    if let Some(p) = map.get(sid).and_then(|v| v.as_u64()) {
+        return Some(p as u32);
+    }
+    let used: Vec<u64> = map.values().filter_map(|v| v.as_u64()).collect();
+    let mut port = c.port_base;
+    while used.contains(&(port as u64)) {
+        port += PORTS_PER_SESSION;
+    }
+    map.insert(sid.to_string(), json!(port));
+    write_json_atomic(&reg_path, &reg).ok()?;
+    Some(port)
+}
+
+fn free_port(c: &Cfg, sid: &str) {
+    let reg_path = pj(&c.state_dir(), "ports.json");
+    if let Some(mut reg) = read_json(&reg_path) {
+        if let Some(map) = reg.as_object_mut() {
+            if map.remove(sid).is_some() {
+                let _ = write_json_atomic(&reg_path, &reg);
+            }
+        }
+    }
 }
 
 /// Link the main checkout's dependency folders and shared files into a new worktree at `path`.
@@ -419,6 +524,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         let _ = std::fs::remove_dir_all(&path);
     }
     let _ = git_in(&c.main, &["worktree", "prune"]);
+    free_port(c, &sid);
     drop(admin);
 
     let mut branch_deleted = false;
