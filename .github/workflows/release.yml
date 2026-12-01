@@ -18,7 +18,7 @@ jobs:
           - os: windows-latest
             bin: onelane.exe
             asset: onelane-windows-x86_64.exe
-          - os: macos-latest
+          - os: macos-26
             bin: onelane
             asset: onelane-macos-arm64
     runs-on: ${{ matrix.os }}
