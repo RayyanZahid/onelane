@@ -245,7 +245,11 @@ Every land passes three checks before trunk moves.
 - No added line may hold a credential. The check matches common token shapes such as AWS keys, GitHub tokens and private key headers.
 - Every gate command you configured must exit 0.
 
-A gate command runs in the main checkout. It receives `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`. The candidate commit exists in the object store and is checked out nowhere, so read files with `git show $ONELANE_CANDIDATE:path`.
+A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, links in the same `.venv`, `node_modules` and `.env` a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
+
+Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
+
+Before version 0.4, gate commands ran in the main checkout, which still holds the old trunk. A test gate there tested code that had already passed, so a change that broke the tests could land. If you wrote gate commands for 0.3 that check out `$ONELANE_CANDIDATE` themselves, they still work. Set `"gate_on_candidate": false` only if a command must run in the main checkout.
 
 ## Settings
 
@@ -273,9 +277,10 @@ onelane works with no settings. To change a default, add `.onelane.json` to the 
 | `file_links` | `.env` | files hard-linked into each worktree |
 | `link_node_modules` | true | link every `node_modules` folder too |
 | `gate_cmds` | none | shell commands that must pass before a land |
+| `gate_on_candidate` | true | run gate commands in a checkout of the candidate (false runs them in the main checkout) |
 | `secret_scan` | true | run the credential check |
 
-These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S` and `ONELANE_BATCH`.
+These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_GATE_ON_CANDIDATE` (0 or 1), `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S` and `ONELANE_BATCH`.
 
 ## Commands
 
