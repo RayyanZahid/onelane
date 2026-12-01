@@ -3,6 +3,9 @@
     "Stop": [
       { "hooks": [{ "type": "command", "command": "onelane hook stop", "timeout": 30 }] }
     ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "onelane hook subagent-stop", "timeout": 30 }] }
+    ],
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "onelane hook prompt", "timeout": 10 }] }
     ],

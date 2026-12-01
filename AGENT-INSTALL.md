@@ -161,9 +161,10 @@ Merge these four entries into the `hooks` object of `~/.claude/settings.json`, w
 
 These four hooks do nothing in a session that wasn't started with `onelane start`, so the person's other sessions behave as before.
 
-Then ask the person whether they also want the two worktree hooks. Explain that these act in every repository on the machine. In a repository set up with `onelane init`, they make the worktrees Claude Code creates for subagents and `claude --worktree` into onelane session worktrees, so that work lands too. In any other repository, they do what Claude Code does by default. Add them only if the person says yes.
+Then ask the person whether they also want the three subagent and worktree hooks. Explain that the two worktree hooks act in every repository on the machine. In a repository set up with `onelane init`, they make the worktrees Claude Code creates for subagents and `claude --worktree` into onelane session worktrees, and SubagentStop lands a subagent's commits when it finishes. In any other repository, they do what Claude Code does by default. Add them only if the person says yes.
 
 ```json
+"SubagentStop": [{ "hooks": [{ "type": "command", "command": "<onelane> hook subagent-stop" }] }],
 "WorktreeCreate": [{ "hooks": [{ "type": "command", "command": "<onelane> hook worktree-create", "timeout": 600 }] }],
 "WorktreeRemove": [{ "hooks": [{ "type": "command", "command": "<onelane> hook worktree-remove", "timeout": 330 }] }]
 ```
@@ -171,7 +172,7 @@ Then ask the person whether they also want the two worktree hooks. Explain that 
 Check all four of these.
 
 1. The file is valid JSON. Run `python -m json.tool ~/.claude/settings.json > /dev/null` or `node -e "JSON.parse(require('fs').readFileSync(process.argv[1]))" ~/.claude/settings.json`.
-2. The file holds `hook stop`, `hook prompt`, `hook post-tool` and `hook session-end` once each, plus the two worktree hooks once each if the person chose them.
+2. The file holds `hook stop`, `hook prompt`, `hook post-tool` and `hook session-end` once each, plus `hook subagent-stop` and the two worktree hooks once each if the person chose them.
 3. Every hook that was in the backup is still in the file.
 4. Every other key in the backup, such as `permissions` or `model`, is unchanged.
 

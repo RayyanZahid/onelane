@@ -35,7 +35,7 @@ const HELP: &str = "onelane: one git worktree per Claude Code session, and one l
   onelane lander run [--once]
   onelane lander stop | resume
 
-  onelane hook stop | prompt | post-tool | session-end | worktree-create | worktree-remove
+  onelane hook stop | subagent-stop | prompt | post-tool | session-end | worktree-create | worktree-remove
                                                  Claude Code hooks (read JSON on stdin)
 
 Common flags: --repo <main checkout> --root <worktree root> --trunk <branch>
@@ -225,6 +225,7 @@ fn cmd_hook(argv: &[String]) -> i32 {
     let arg = argv.get(1).map(|x| x.as_str()).unwrap_or("");
     match sub {
         "stop" => hook::stop(),
+        "subagent-stop" => hook::subagent_stop(),
         "prompt" => hook::prompt(),
         "post-tool" => hook::post_tool(),
         "session-end" => hook::session_end(),
