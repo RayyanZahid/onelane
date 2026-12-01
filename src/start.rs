@@ -127,12 +127,22 @@ pub fn start(argv: &[String]) -> i32 {
         args.insert(0, session.clone());
         args.insert(0, "--session-id".to_string());
     }
-    let env = [
+    let mut env = vec![
         ("ONELANE", "1".to_string()),
         ("ONELANE_SESSION_WT", path.clone()),
         ("ONELANE_MAIN", c.main.clone()),
         ("ONELANE_SESSION_ID", sid),
         ("ONELANE_CLAUDE_SESSION_ID", session),
     ];
+    // The first of this session's ten ports. Dev servers started in the session use it, so two
+    // sessions never fight over one port.
+    if let Some(p) = res["port"].as_u64() {
+        env.push(("ONELANE_PORT", p.to_string()));
+    }
+    for s in res["setup"].as_array().into_iter().flatten() {
+        if s["exit"].as_i64() != Some(0) {
+            eprintln!("onelane: setup command `{}` exited {}:\n{}", s["cmd"].as_str().unwrap_or(""), s["exit"], s["output"].as_str().unwrap_or(""));
+        }
+    }
     run_claude(&path, &args, &env)
 }

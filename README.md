@@ -203,6 +203,10 @@ onelane start
 
 That creates a worktree, starts `claude` inside it and sets the environment the hooks look for. Any other argument goes straight to `claude`, so `onelane start --model opus` works.
 
+A new worktree gets what it needs from the main checkout. Folders like `.venv` and `node_modules` are linked, so they aren't installed twice. `.env` is copied, so a session can change it without touching main or the other sessions. Any untracked file your `.worktreeinclude` lists is copied too. That's the same file Claude Code reads, one gitignore-style pattern per line, such as `.env.local` or `certs/`. Then the `setup` commands from your settings run in the new worktree.
+
+Each session also gets its own block of ten ports. `onelane start` sets `ONELANE_PORT` to the first one, so start a dev server on `$ONELANE_PORT` and two sessions never fight over a port. The block is freed when the worktree is removed.
+
 From there you work as usual. The flow goes like this.
 
 1. Claude edits files in the worktree. When it ends a turn with uncommitted changes, the Stop hook asks it to commit.
@@ -261,9 +265,11 @@ onelane works with no settings. To change a default, add `.onelane.json` to the 
   "root": "C:\\wt\\myrepo",
   "sparse_exclude": ["big-assets"],
   "dir_links": [".venv"],
-  "file_links": [".env"],
+  "copy_files": [".env"],
   "link_node_modules": true,
-  "gate_cmds": ["./scripts/lint-changed.sh"],
+  "setup": ["npm run codegen"],
+  "sequence_dirs": ["migrations"],
+  "gate_cmds": ["npm test"],
   "secret_scan": true
 }
 ```
@@ -274,13 +280,20 @@ onelane works with no settings. To change a default, add `.onelane.json` to the 
 | `root` | `C:\wt\<repo>` on Windows, `~/wt/<repo>` elsewhere | where session worktrees live |
 | `sparse_exclude` | none | top-level folders to leave out of each worktree |
 | `dir_links` | `.venv` | folders linked from the main checkout into each worktree |
-| `file_links` | `.env` | files hard-linked into each worktree |
+| `copy_files` | `.env` | files copied into each worktree (`.worktreeinclude` adds more) |
+| `file_links` | none | files hard-linked into each worktree, so every session shares one copy |
 | `link_node_modules` | true | link every `node_modules` folder too |
+| `setup` | none | shell commands run once in each new worktree; a failure is reported and stops the list |
+| `ports` | true | give each session ten ports of its own, starting at `ONELANE_PORT` |
+| `port_base` | 20000 | the first port onelane hands out |
+| `sequence_dirs` | none | folders whose files start with a number no two files may share |
 | `gate_cmds` | none | shell commands that must pass before a land |
 | `gate_on_candidate` | true | run gate commands in a checkout of the candidate (false runs them in the main checkout) |
 | `secret_scan` | true | run the credential check |
 
-These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_GATE_ON_CANDIDATE` (0 or 1), `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S` and `ONELANE_BATCH`.
+These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_GATE_ON_CANDIDATE` (0 or 1), `ONELANE_PORTS` (0 or 1), `ONELANE_PORT_BASE`, `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S` and `ONELANE_BATCH`.
+
+A setup command receives `ONELANE_SESSION_WT`, `ONELANE_SESSION_ID`, `ONELANE_MAIN` and `ONELANE_PORT`.
 
 ## Commands
 
@@ -340,14 +353,20 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `entries/<session>/<n>.json` | one file per submission |
 | `bounces/<session>.json` | the latest bounce and its history |
 | `worktrees/<session>.json` | what onelane knows about each worktree |
+| `ports.json` | which session holds which block of ports |
+| `worktree.lock` | held while git adds or removes a worktree |
 | `timings.jsonl` | one line per finished submission |
 | `made.jsonl` | what each removed session committed and kept |
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
 
-## Limits in version 0.3
+## Limits in version 0.4
 
 A branch with a merge commit bounces. Rebase it into a straight line first.
+
+Two sessions that edit the same lines find out only when the second one lands and bounces. onelane gives no warning while they work.
+
+A subagent's worktree lands through the hourly sweep, which waits until the worktree has been idle for 6 hours. Run `onelane wt sweep --submit-unlanded --idle-hours 0` to land it sooner.
 
 `onelane start` passes `--resume` through to `claude`, and Claude Code lists transcripts by starting folder. A session started in one worktree therefore shows up only when you resume from that worktree.
 
