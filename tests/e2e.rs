@@ -680,3 +680,27 @@ fn setup_commands_run_in_a_new_worktree() {
     assert_eq!(v["setup"][1]["exit"], 4, "{v}");
     assert!(!path.join("never.txt").exists(), "setup stops at the first failure: {v}");
 }
+
+#[test]
+fn two_sessions_cannot_land_the_same_sequence_number() {
+    let e = setup("sequence");
+    let cfg = serde_json::json!({"sequence_dirs": ["migrations"]});
+    std::fs::write(e.main.join(".onelane.json"), cfg.to_string()).unwrap();
+    std::fs::create_dir_all(e.main.join("migrations")).unwrap();
+    std::fs::write(e.main.join("migrations").join("0003-init.sql"), "init\n").unwrap();
+    git(&e.main, &["add", "-A"]);
+    git(&e.main, &["commit", "-q", "-m", "migrations"]);
+    let (s1, p1) = session(&e, "baba0007");
+    let (s2, p2) = session(&e, "baba0008");
+    commit(&p1, "migrations/0004-add-users.sql", "users\n", "add users");
+    commit(&p2, "migrations/0004-add-orders.sql", "orders\n", "add orders");
+
+    let (_, v1) = submit(&e, &s1, &[]);
+    assert_eq!(v1["state"], "landed", "{v1}");
+    let (code, v2) = submit(&e, &s2, &[]);
+    assert_eq!(code, 1, "{v2}");
+    assert_eq!(v2["reason"], "gate_failed", "{v2}");
+    let detail = v2["detail"].as_str().unwrap();
+    assert!(detail.contains("0004") && detail.contains("0005"), "the bounce names the next free number: {detail}");
+    assert!(!e.main.join("migrations").join("0004-add-orders.sql").exists());
+}
