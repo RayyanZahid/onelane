@@ -477,10 +477,12 @@ impl<'a> Lander<'a> {
             return Err(format!("the gate worktree {dir} is left from an earlier land and could not be removed"));
         }
         let main = &self.c.main;
+        let admin = crate::wt::admin_lock(self.c)?;
         git_must(main, &["worktree", "add", "-q", "--no-checkout", "--detach", &dir, cand])?;
         // Per-worktree settings before anything reads the tree, as for a session.
         let _ = git_in(&dir, &["config", "--worktree", "core.fsmonitor", "false"]);
         let _ = git_in(&dir, &["config", "--worktree", "core.longpaths", "true"]);
+        drop(admin);
         let filled = git_must(&dir, &["reset", "-q", "--hard", cand]).and_then(|_| crate::wt::link_shared(self.c, &dir, false));
         if let Err(e) = filled {
             self.drop_gate_tree(&dir);
@@ -498,12 +500,14 @@ impl<'a> Lander<'a> {
                     return;
                 }
             }
+            let admin = crate::wt::admin_lock(self.c).ok();
             let _ = git_in(&self.c.main, &["worktree", "remove", "--force", dir]);
             if std::path::Path::new(dir).is_dir() && crate::wt::find_dir_links(dir).is_empty() {
                 let _ = std::fs::remove_dir_all(dir);
             }
+            let _ = git_in(&self.c.main, &["worktree", "prune"]);
+            drop(admin);
         }
-        let _ = git_in(&self.c.main, &["worktree", "prune"]);
     }
 
     // --- advance the main checkout -------------------------------------------------------
