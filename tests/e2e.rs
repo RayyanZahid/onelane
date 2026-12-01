@@ -424,13 +424,17 @@ fn a_bounce_is_shown_once() {
     let ms = e.main.to_string_lossy().to_string();
     let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
     let input = serde_json::json!({"cwd": ps}).to_string();
-    let (_, first) = run(&e, &p2, &["hook", "prompt"], &env, Some(&input));
+    // The bounce reaches the session after its next tool call, in the middle of a turn.
+    let (_, first) = run(&e, &p2, &["hook", "post-tool"], &env, Some(&input));
     let v: Value = serde_json::from_str(first.trim()).unwrap_or_else(|_| panic!("not JSON: {first}"));
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse", "{v}");
     let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(ctx.contains("LANDING BOUNCE") && ctx.contains("a.txt"), "{ctx}");
     assert!(ctx.contains("Lander's fix:"), "the lander's own fix line is passed on: {ctx}");
     let (_, second) = run(&e, &p2, &["hook", "prompt"], &env, Some(&input));
     assert!(second.trim().is_empty(), "the same bounce is not shown twice: {second}");
+    let (_, third) = run(&e, &p2, &["hook", "post-tool"], &env, Some(&input));
+    assert!(third.trim().is_empty(), "nor after the next tool call: {third}");
 
     // The session that did not bounce sees nothing, and never runs git to find that out.
     let p1s = p1.to_string_lossy().to_string();
@@ -703,4 +707,83 @@ fn two_sessions_cannot_land_the_same_sequence_number() {
     let detail = v2["detail"].as_str().unwrap();
     assert!(detail.contains("0004") && detail.contains("0005"), "the bounce names the next free number: {detail}");
     assert!(!e.main.join("migrations").join("0004-add-orders.sql").exists());
+}
+
+fn hook_out(out: &str) -> String {
+    out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+}
+
+#[test]
+fn a_subagent_worktree_is_a_session_that_lands() {
+    let e = setup("subagent");
+    let (_, parent) = session(&e, "baba0009");
+    commit(&parent, "p.txt", "parent work\n", "parent work");
+    let ps = parent.to_string_lossy().to_string();
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str())];
+
+    let input = serde_json::json!({"cwd": ps, "session_id": "claude-1", "name": "agent-a1", "hook_event_name": "WorktreeCreate"}).to_string();
+    let (code, out) = run(&e, &parent, &["hook", "worktree-create"], &env, Some(&input));
+    assert_eq!(code, 0, "{out}");
+    let child = PathBuf::from(hook_out(&out));
+    // Compare names only: the temp folder can be spelled two ways on Windows (RUNNER~1).
+    let child_sid = child.file_name().unwrap().to_string_lossy().to_string();
+    assert_eq!(child.parent().unwrap().file_name().unwrap(), "wt", "the subagent's worktree sits with the sessions: {}", child.display());
+    assert!(child.join("p.txt").is_file(), "it starts from the parent's HEAD");
+    assert!(!parent.join(".claude").exists(), "nothing appears inside the parent's worktree");
+    let (_, rows) = onelane(&e, &["wt", "list"]);
+    let found = rows.as_array().unwrap().iter().any(|r| r["sid"].as_str() == Some(child_sid.as_str()) && r["registered"] == true);
+    assert!(found, "{rows}");
+
+    commit(&child, "c.txt", "subagent work\n", "subagent work");
+    let cs = child.to_string_lossy().to_string();
+    let input = serde_json::json!({"cwd": ps, "worktree_path": cs, "hook_event_name": "WorktreeRemove"}).to_string();
+    let (code, out) = run(&e, &parent, &["hook", "worktree-remove"], &env, Some(&input));
+    assert_eq!(code, 0, "{out}");
+    assert!(e.main.join("c.txt").is_file(), "the subagent's commit landed before removal");
+    assert!(!child.exists());
+}
+
+#[test]
+fn a_dirty_subagent_worktree_is_kept() {
+    let e = setup("subdirty");
+    let ms = e.main.to_string_lossy().to_string();
+    let input = serde_json::json!({"cwd": ms, "session_id": "claude-2", "name": "agent-b2"}).to_string();
+    let (code, out) = run(&e, &e.main, &["hook", "worktree-create"], &[], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    let child = PathBuf::from(hook_out(&out));
+    std::fs::write(child.join("wip.txt"), "not committed\n").unwrap();
+    let input = serde_json::json!({"cwd": ms, "worktree_path": child.to_string_lossy()}).to_string();
+    let (code, _) = run(&e, &e.main, &["hook", "worktree-remove"], &[], Some(&input));
+    assert_eq!(code, 1, "removal is refused so Claude Code reports it");
+    assert!(child.join("wip.txt").is_file());
+}
+
+#[test]
+fn worktree_create_outside_onelane_does_what_claude_code_would() {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("onelane-plain-{}-{}", std::process::id(), nanos % 1_000_000));
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "dev@example.com"]);
+    git(&repo, &["config", "user.name", "Dev"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let e = Env { root: dir.join("wt"), kept: dir.join("kept"), main: repo.clone(), dir };
+
+    let rs = repo.to_string_lossy().to_string();
+    let input = serde_json::json!({"cwd": rs, "name": "feature-x"}).to_string();
+    let (code, out) = run(&e, &repo, &["hook", "worktree-create"], &[], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    let path = PathBuf::from(hook_out(&out));
+    assert!(path.ends_with(Path::new(".claude").join("worktrees").join("feature-x")), "{}", path.display());
+    assert!(path.join("a.txt").is_file());
+    assert!(!repo.join(".git").join("onelane").join("trunk").exists(), "the repository was not set up for onelane");
+
+    let input = serde_json::json!({"cwd": rs, "worktree_path": path.to_string_lossy()}).to_string();
+    let (code, out) = run(&e, &repo, &["hook", "worktree-remove"], &[], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    assert!(!path.exists());
 }

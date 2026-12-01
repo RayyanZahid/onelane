@@ -6,8 +6,17 @@
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "onelane hook prompt", "timeout": 10 }] }
     ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "onelane hook post-tool", "timeout": 10 }] }
+    ],
     "SessionEnd": [
       { "hooks": [{ "type": "command", "command": "onelane hook session-end", "timeout": 10 }] }
+    ],
+    "WorktreeCreate": [
+      { "hooks": [{ "type": "command", "command": "onelane hook worktree-create", "timeout": 600 }] }
+    ],
+    "WorktreeRemove": [
+      { "hooks": [{ "type": "command", "command": "onelane hook worktree-remove", "timeout": 330 }] }
     ]
   }
 }

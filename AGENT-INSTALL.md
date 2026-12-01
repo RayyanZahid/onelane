@@ -130,7 +130,7 @@ Check: `onelane init` prints `"ok":true`, and its `trunk` field is the branch th
 
 ## 7. Ask: register the hooks
 
-onelane needs three Claude Code hooks. Show the person the change below and wait for their yes before you write anything.
+onelane needs four Claude Code hooks, and offers two optional ones. Show the person the change below and wait for their yes before you write anything.
 
 First, find the absolute path of the binary. Use it in the hooks, so they work whatever `PATH` the hook process gets.
 
@@ -146,26 +146,34 @@ Back up the settings file before you change it.
 cp ~/.claude/settings.json ~/.claude/settings.json.before-onelane 2>/dev/null || echo "no settings file yet"
 ```
 
-Merge these three entries into the `hooks` object of `~/.claude/settings.json`, with `<onelane>` replaced by the absolute path. If an event such as `Stop` already has entries, add onelane's entry to that array and keep every existing entry. If the file doesn't exist, create it with only this content.
+Merge these four entries into the `hooks` object of `~/.claude/settings.json`, with `<onelane>` replaced by the absolute path. If an event such as `Stop` already has entries, add onelane's entry to that array and keep every existing entry. If the file doesn't exist, create it with only this content.
 
 ```json
 {
   "hooks": {
     "Stop": [{ "hooks": [{ "type": "command", "command": "<onelane> hook stop" }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "<onelane> hook prompt" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "<onelane> hook post-tool" }] }],
     "SessionEnd": [{ "hooks": [{ "type": "command", "command": "<onelane> hook session-end" }] }]
   }
 }
 ```
 
+These four hooks do nothing in a session that wasn't started with `onelane start`, so the person's other sessions behave as before.
+
+Then ask the person whether they also want the two worktree hooks. Explain that these act in every repository on the machine. In a repository set up with `onelane init`, they make the worktrees Claude Code creates for subagents and `claude --worktree` into onelane session worktrees, so that work lands too. In any other repository, they do what Claude Code does by default. Add them only if the person says yes.
+
+```json
+"WorktreeCreate": [{ "hooks": [{ "type": "command", "command": "<onelane> hook worktree-create", "timeout": 600 }] }],
+"WorktreeRemove": [{ "hooks": [{ "type": "command", "command": "<onelane> hook worktree-remove", "timeout": 330 }] }]
+```
+
 Check all four of these.
 
 1. The file is valid JSON. Run `python -m json.tool ~/.claude/settings.json > /dev/null` or `node -e "JSON.parse(require('fs').readFileSync(process.argv[1]))" ~/.claude/settings.json`.
-2. The file holds `hook stop`, `hook prompt` and `hook session-end` once each.
+2. The file holds `hook stop`, `hook prompt`, `hook post-tool` and `hook session-end` once each, plus the two worktree hooks once each if the person chose them.
 3. Every hook that was in the backup is still in the file.
 4. Every other key in the backup, such as `permissions` or `model`, is unchanged.
-
-The hooks do nothing in a session that wasn't started with `onelane start`, so the person's other sessions behave as before.
 
 ## 8. Ask: tell the person about the two optional extras
 
@@ -188,7 +196,7 @@ Tell the person these four things.
 
 To remove onelane from this machine, do these steps in order.
 
-1. Restore the settings backup with `cp ~/.claude/settings.json.before-onelane ~/.claude/settings.json`. Or delete only the three onelane hook entries, if the person changed settings since.
+1. Restore the settings backup with `cp ~/.claude/settings.json.before-onelane ~/.claude/settings.json`. Or delete only the onelane hook entries, if the person changed settings since.
 2. In each repository that used onelane, run `onelane wt list`. Land or keep any work it shows, then run `onelane wt remove --session <id>` for each worktree.
 3. Delete `.git/onelane` in that repository once `onelane wt list` prints `[]`.
 4. Delete the binary from `~/.local/bin`.
