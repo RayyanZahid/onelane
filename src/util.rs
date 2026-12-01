@@ -433,6 +433,20 @@ impl Lock {
         let _ = w.write_all(format!("{}\n", std::process::id()).as_bytes());
         Some(Lock { f })
     }
+
+    /// Wait up to `timeout_s` for the lock. None when it stays held that long.
+    pub fn wait(path: &str, timeout_s: f64) -> Option<Lock> {
+        let end = now() + timeout_s;
+        loop {
+            if let Some(l) = Lock::acquire(path) {
+                return Some(l);
+            }
+            if now() > end {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for Lock {

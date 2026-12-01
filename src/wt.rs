@@ -149,6 +149,14 @@ pub fn meta_dir(c: &Cfg) -> String {
     pj(&c.state_dir(), "worktrees")
 }
 
+/// Held around `git worktree add`, `remove` and `prune`. Git reads every worktree's admin
+/// folder while it adds one, and a half-written folder from a parallel add makes it fail with
+/// "failed to read .git/worktrees/<name>/commondir".
+pub fn admin_lock(c: &Cfg) -> Res<Lock> {
+    Lock::wait(&pj(&c.state_dir(), "worktree.lock"), 120.0)
+        .ok_or_else(|| "another onelane process held the worktree lock for 2 minutes".to_string())
+}
+
 /// Registered worktrees, keyed by `ckey(path)`, from `git worktree list --porcelain`.
 pub fn registered(repo: &str) -> Res<HashMap<String, Reg>> {
     let text = git_must(repo, &["worktree", "list", "--porcelain"])?;
@@ -231,6 +239,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
         return Err(format!("{path} exists and is not a registered worktree"));
     }
     let base = base.unwrap_or(&c.trunk);
+    let admin = admin_lock(c)?;
     if git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok() {
         git_must(&c.main, &["worktree", "add", "-q", "--no-checkout", &path, &branch])?;
     } else {
@@ -242,6 +251,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
     git_must(&path, &["config", "--worktree", "user.name", &c.name(&sid)])?;
     git_must(&path, &["config", "--worktree", "core.fsmonitor", "false"])?;
     git_must(&path, &["config", "--worktree", "core.longpaths", "true"])?;
+    drop(admin);
 
     let sparse = !full && !c.sparse_exclude.is_empty();
     if sparse {
@@ -395,6 +405,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
             unlinked.push(rel);
         }
     }
+    let admin = admin_lock(c)?;
     if info.is_some() {
         let p = git_in(&c.main, &["worktree", "remove", "--force", &path]);
         if !p.ok() && Path::new(&path).is_dir() {
@@ -408,6 +419,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         let _ = std::fs::remove_dir_all(&path);
     }
     let _ = git_in(&c.main, &["worktree", "prune"]);
+    drop(admin);
 
     let mut branch_deleted = false;
     let mut branch_kept: Option<String> = None;
