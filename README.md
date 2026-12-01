@@ -190,6 +190,7 @@ Next, register the hooks. Add this to `~/.claude/settings.json`, or merge it int
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "onelane hook prompt" }] }],
     "PostToolUse": [{ "hooks": [{ "type": "command", "command": "onelane hook post-tool" }] }],
     "SessionEnd": [{ "hooks": [{ "type": "command", "command": "onelane hook session-end" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "onelane hook subagent-stop" }] }],
     "WorktreeCreate": [{ "hooks": [{ "type": "command", "command": "onelane hook worktree-create", "timeout": 600 }] }],
     "WorktreeRemove": [{ "hooks": [{ "type": "command", "command": "onelane hook worktree-remove", "timeout": 330 }] }]
   }
@@ -198,7 +199,13 @@ Next, register the hooks. Add this to `~/.claude/settings.json`, or merge it int
 
 The first four hooks do nothing in a session you started without onelane. This repository also ships the same hooks as a Claude Code plugin in `hooks/hooks.json`. The plugin install path has had no test yet, so the settings file is the sure route.
 
-The last two are optional, and they act in every repository. Claude Code makes a worktree of its own for a subagent set to `isolation: "worktree"`, for `claude --worktree` and for a background session. Without these hooks, onelane never sees that worktree. Its branch never lands, and in a session it leaves a `.claude/` folder that keeps the Stop hook asking for a commit. With them, onelane makes the worktree instead, as an ordinary session worktree branched from where the caller is. Its commits land through the lander. When Claude Code removes it, onelane lands any committed work first, and keeps the worktree if it holds uncommitted changes. Claude Code keeps a subagent's worktree after the subagent finishes, so the hourly sweep lands and removes those. In a repository where you never ran `onelane init`, the two hooks do what Claude Code would have done itself.
+The last three are optional and work together. Claude Code makes a worktree of its own for a subagent set to `isolation: "worktree"`, for `claude --worktree` and for a background session. Without these hooks, onelane never sees that worktree. Its branch never lands, and in a session it leaves a `.claude/` folder that keeps the Stop hook asking for a commit.
+
+With them, onelane makes the worktree instead, as an ordinary session worktree branched from where the caller is. When a subagent finishes, the SubagentStop hook does for it what the Stop hook does for a session. It asks the subagent to commit any uncommitted change, then submits the commits to the lander. When the session that started the subagent ends, onelane removes the subagent's worktree once its work has landed. For `claude --worktree`, onelane lands committed work when Claude Code removes the worktree, and keeps the worktree if it holds uncommitted changes.
+
+The two worktree hooks act in every repository. In a repository where you never ran `onelane init`, they do what Claude Code would have done itself.
+
+We checked this against Claude Code 2.1.333 on a real session. A subagent that wrote a file without committing was asked to commit by SubagentStop, and its commit landed on trunk before the parent session finished. Note that this rule wins over the parent's instructions, the same way the Stop hook does in a session. A subagent told not to run git still commits when SubagentStop asks.
 
 ## Start a session
 
@@ -354,7 +361,7 @@ Gate commands run in a checkout of the candidate instead of the main checkout. S
 
 `.env` is copied into each new worktree instead of hard-linked. Before, one session's edit to `.env` changed it in main and in every other session at once. Worktrees made before 0.4 keep their link. If you want the old shared file, set `"file_links": [".env"]` and `"copy_files": []`.
 
-There are three more hooks to register: `post-tool`, and the optional `worktree-create` and `worktree-remove`. See "Set up a repository".
+There are more hooks to register: `post-tool`, and the optional `subagent-stop`, `worktree-create` and `worktree-remove`. See "Set up a repository".
 
 ## How to turn it off
 
@@ -383,9 +390,6 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 A branch with a merge commit bounces. Rebase it into a straight line first.
 
 Two sessions that edit the same lines find out only when the second one lands and bounces. onelane gives no warning while they work.
-
-A subagent's worktree lands through the hourly sweep, which waits until the worktree has been idle for 6 hours. Run `onelane wt sweep --submit-unlanded --idle-hours 0` to land it sooner.
-
 `onelane start` passes `--resume` through to `claude`, and Claude Code lists transcripts by starting folder. A session started in one worktree therefore shows up only when you resume from that worktree.
 
 The credential check is small. Add your own scanner as a gate command if you need wider coverage.

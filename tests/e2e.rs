@@ -743,6 +743,51 @@ fn a_subagent_worktree_is_a_session_that_lands() {
     assert!(!child.exists());
 }
 
+/// Measured with Claude Code 2.1.333 on 2026-12-01: SubagentStop arrives with `cwd` set to the
+/// subagent's worktree and the parent's ONELANE_SESSION_WT still in the environment, and
+/// WorktreeRemove never comes for a subagent.
+#[test]
+fn subagent_stop_asks_for_a_commit_then_lands_it() {
+    let e = setup("substop");
+    let (_, parent) = session(&e, "baba0010");
+    let ps = parent.to_string_lossy().to_string();
+    let ms = e.main.to_string_lossy().to_string();
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+    let input = serde_json::json!({"cwd": ps, "session_id": "claude-3", "name": "agent-c3"}).to_string();
+    let (code, out) = run(&e, &parent, &["hook", "worktree-create"], &env, Some(&input));
+    assert_eq!(code, 0, "{out}");
+    let child = PathBuf::from(hook_out(&out));
+    let cs = child.to_string_lossy().to_string();
+
+    std::fs::write(child.join("draft.txt"), "draft\n").unwrap();
+    let stop = serde_json::json!({"cwd": cs, "agent_id": "a1", "agent_type": "worker", "stop_hook_active": false}).to_string();
+    let (_, out) = run(&e, &child, &["hook", "subagent-stop"], &env, Some(&stop));
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    assert_eq!(v["decision"], "block", "a dirty subagent is asked to commit: {v}");
+
+    git(&child, &["add", "-A"]);
+    git(&child, &["commit", "-q", "-m", "add draft"]);
+    let stop = serde_json::json!({"cwd": cs, "agent_id": "a1", "agent_type": "worker", "stop_hook_active": true}).to_string();
+    let (code, out) = run(&e, &child, &["hook", "subagent-stop"], &env, Some(&stop));
+    assert_eq!(code, 0, "{out}");
+    let t0 = Instant::now();
+    while !e.main.join("draft.txt").exists() && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(e.main.join("draft.txt").is_file(), "the subagent's commit landed without waiting for the sweep");
+
+    // The parent's SessionEnd retires the landed subagent worktree along with its own.
+    let end = serde_json::json!({"cwd": ps, "reason": "other"}).to_string();
+    let (code, _) = run(&e, &parent, &["hook", "session-end"], &env, Some(&end));
+    assert_eq!(code, 0);
+    let t0 = Instant::now();
+    while (child.exists() || parent.exists()) && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!child.exists(), "the subagent's worktree is removed");
+    assert!(!parent.exists(), "and so is the session's own");
+}
+
 #[test]
 fn a_dirty_subagent_worktree_is_kept() {
     let e = setup("subdirty");

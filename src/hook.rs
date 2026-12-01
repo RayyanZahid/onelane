@@ -68,18 +68,30 @@ pub fn detect(cwd: &str) -> Option<Wt> {
     if ckey(l[0]) == ckey(l[1]) {
         return None; // the main checkout
     }
+    let head = l.get(3).copied().unwrap_or("");
     if let Some(want) = envs("ONELANE_SESSION_WT") {
-        if ckey(&want) != ckey(l[2]) {
+        if ckey(&want) != ckey(l[2]) && !made_for_claude(l[1], head) {
             return None; // some other worktree
         }
     }
-    let head = l.get(3).copied().unwrap_or("");
     let sid = head.strip_prefix("refs/heads/s/").map(|x| x.to_string()).or_else(|| envs("ONELANE_SESSION_ID"))?;
     if !sid_ok(&sid) {
         return None;
     }
     let main = envs("ONELANE_MAIN").map(|m| canon(&m)).unwrap_or_else(|| parent(&canon(l[1])));
     Some(Wt { wt: canon(l[2]), main, sid, branch: head.strip_prefix("refs/heads/").unwrap_or(head).to_string() })
+}
+
+/// True when `hook worktree-create` made this worktree for Claude Code, such as a subagent's.
+/// The subagent inherits its parent's ONELANE_SESSION_WT, so the path check alone would skip
+/// it, and its commits would never be submitted.
+fn made_for_claude(common: &str, head: &str) -> bool {
+    let sid = match head.strip_prefix("refs/heads/s/") {
+        Some(s) if sid_ok(s) => s,
+        _ => return false,
+    };
+    let meta = pj(&pj(&pj(common, "onelane"), "worktrees"), &format!("{sid}.json"));
+    read_json(&meta).map(|m| m["kind"].as_str() == Some("claude-worktree")).unwrap_or(false)
 }
 
 fn cfg_for(w: &Wt) -> Option<Cfg> {
@@ -108,6 +120,14 @@ fn unlanded(c: &Cfg, cwd: &str) -> Option<Vec<String>> {
 }
 
 // ------------------------------------------------------------------ Stop
+
+/// SubagentStop: Claude Code sends it with `cwd` set to the subagent's worktree. For a worktree
+/// onelane made, it does what Stop does for a session: ask for a commit while the tree is dirty,
+/// and submit the commits once it is clean. Claude Code keeps a subagent's worktree and never
+/// sends WorktreeRemove for it, so without this its work would wait for the sweep.
+pub fn subagent_stop() -> i32 {
+    stop()
+}
 
 pub fn stop() -> i32 {
     if !on() {
@@ -562,11 +582,12 @@ pub fn session_end() -> i32 {
     }
     let dirty = git_in(&w.wt, &["status", "--porcelain"]).raw().lines().filter(|l| !l.is_empty()).count();
     let pending = unlanded(&c, &w.wt).map(|p| p.len()).unwrap_or(1);
-    if dirty > 0 || pending > 0 {
+    let keep_own = dirty > 0 || pending > 0;
+    if keep_own {
         log(&c, json!({"event": "kept", "sid": w.sid, "dirty": dirty, "unlanded": pending, "reason": why}));
-        return 0;
     }
-    let job = json!({"sid": w.sid, "wt": w.wt, "main": w.main});
+    // The worker also retires the worktrees this session's subagents worked in, once landed.
+    let job = json!({"sid": w.sid, "wt": w.wt, "main": w.main, "children_only": keep_own});
     let pid = spawn_detached(&["hook".to_string(), "worker-remove".to_string(), job.to_string()], &w.main);
     log(&c, json!({"event": "remove-spawned", "job": job, "worker_pid": pid, "reason": why}));
     0
@@ -586,7 +607,36 @@ pub fn worker_remove(job_text: &str) -> i32 {
         Ok(c) => c,
         Err(_) => return 0,
     };
+    for child in children_of(&c, &sid) {
+        // wt::remove refuses a dirty or unlanded worktree, so a child still working is left alone.
+        // A child whose last submit is still landing gets up to a minute.
+        let mut res = json!({});
+        for _ in 0..12 {
+            res = wt::remove(&c, Some(&child), None, false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
+            let landing = res["reason"].as_str().map(|r| r.starts_with("unlanded")).unwrap_or(false);
+            if !landing {
+                break;
+            }
+            sleep(5.0);
+        }
+        log(&c, json!({"event": "removed-child", "sid": child, "parent": sid, "result": res}));
+    }
+    if job["children_only"].as_bool() == Some(true) {
+        return 0;
+    }
     let res = wt::remove(&c, Some(&sid), job["wt"].as_str(), false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
     log(&c, json!({"event": "removed", "sid": sid, "result": res}));
     0
+}
+
+/// The worktrees `hook worktree-create` made for subagents of session `sid`.
+fn children_of(c: &Cfg, sid: &str) -> Vec<String> {
+    let md = wt::meta_dir(c);
+    list_dir_names(&md)
+        .into_iter()
+        .filter(|n| n.ends_with(".json"))
+        .filter_map(|n| read_json(&pj(&md, &n)))
+        .filter(|m| m["kind"].as_str() == Some("claude-worktree") && m["parent"].as_str() == Some(sid))
+        .filter_map(|m| m["sid"].as_str().map(|s| s.to_string()))
+        .collect()
 }
