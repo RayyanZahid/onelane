@@ -25,12 +25,10 @@ Run every command in a bash shell. On Windows, use Git Bash, which Claude Code a
 ```bash
 git --version
 claude --version
-gh auth status
+curl --version
 ```
 
-Check: git is 2.40 or newer, and `claude` prints a version.
-
-The repository is private, so `gh` must be signed in to a GitHub account that has access to `RayyanZahid/onelane`. If `gh` is missing or not signed in, stop and ask the person to install it from https://cli.github.com and run `gh auth login`.
+Check: git is 2.40 or newer, `claude` prints a version, and `curl` is installed. The repository is public, so the download needs no GitHub account.
 
 ## 2. Pick the binary for this machine
 
@@ -54,7 +52,9 @@ Download the binary and the checksum file into a new, empty folder. Replace `<fi
 ```bash
 DL="$(mktemp -d)"
 cd "$DL"
-gh release download --repo RayyanZahid/onelane --pattern '<file>' --pattern SHA256SUMS
+BASE=https://github.com/RayyanZahid/onelane/releases/latest/download
+curl -fsSLO "$BASE/<file>"
+curl -fsSLO "$BASE/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing 2>/dev/null || shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
