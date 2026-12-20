@@ -340,23 +340,56 @@ pub enum Turn {
     /// A newer submission of the same session has landed. Landing this one now would bring back what
     /// the session has changed or taken out since.
     Overtaken,
+    /// The session rewrote a commit that had landed, and trunk would still hold what it changed or
+    /// took out. The session has to say what it wants.
+    Rewritten,
     Unclear,
 }
 
 /// `newer_landed`: whether a newer submission of the same session has landed. `adds`: the entry would
-/// change trunk, or conflicts with it.
-pub fn turn(newer_landed: Answer, adds: bool) -> (r: Turn)
+/// change trunk, or conflicts with it. `gone`: the session's last landed commit is no longer in the
+/// history of this entry, because it was amended, dropped or squashed. `whole`: trunk would hold
+/// everything the session changed since that commit. An entry that adds nothing is no proof of that.
+pub fn turn(newer_landed: Answer, adds: bool, gone: Answer, whole: Answer) -> (r: Turn)
     ensures
-        r is Go <==> (!adds || newer_landed is No),
-        r is Overtaken <==> (adds && newer_landed is Yes),
+        r is Go <==> (gone is No || whole is Yes) && (!adds || newer_landed is No),
+        r is Overtaken <==> newer_landed is Yes && (adds || (gone is Yes && whole is No)),
+        r is Rewritten <==> newer_landed is No && gone is Yes && whole is No,
 {
-    if !adds {
-        return Turn::Go;
-    }
+    let lost = match whole {
+        Answer::Yes => Answer::No,
+        _ => match gone {
+            Answer::No => Answer::No,
+            Answer::Unknown => Answer::Unknown,
+            Answer::Yes => match whole {
+                Answer::No => Answer::Yes,
+                _ => Answer::Unknown,
+            },
+        },
+    };
     match newer_landed {
-        Answer::No => Turn::Go,
-        Answer::Yes => Turn::Overtaken,
-        Answer::Unknown => Turn::Unclear,
+        Answer::Yes => if adds {
+            Turn::Overtaken
+        } else {
+            match lost {
+                Answer::No => Turn::Go,
+                Answer::Yes => Turn::Overtaken,
+                Answer::Unknown => Turn::Unclear,
+            }
+        },
+        Answer::No => match lost {
+            Answer::No => Turn::Go,
+            Answer::Yes => Turn::Rewritten,
+            Answer::Unknown => Turn::Unclear,
+        },
+        Answer::Unknown => if adds {
+            Turn::Unclear
+        } else {
+            match lost {
+                Answer::No => Turn::Go,
+                _ => Turn::Unclear,
+            }
+        },
     }
 }
 

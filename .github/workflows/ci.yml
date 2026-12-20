@@ -43,8 +43,9 @@ jobs:
           RUN: ${{ github.run_number }}
         run: |
           cargo test --no-run
+          # This shell runs with -e, so a failure has to be caught where it happens.
           for i in 0 1 2 3; do
-            ( ONELANE_FUZZ_FIRST=$((RUN * 1000 + i * 100 + 1)) ONELANE_FUZZ_SEEDS=40 cargo test --test e2e random_ -- --nocapture > "r$i.log" 2>&1; echo $? > "r$i.exit" ) &
+            ( ONELANE_FUZZ_FIRST=$((RUN * 1000 + i * 100 + 1)) ONELANE_FUZZ_SEEDS=40 cargo test --test e2e random_ -- --nocapture > "r$i.log" 2>&1 && echo 0 > "r$i.exit" || echo 1 > "r$i.exit" ) &
           done
           wait
           grep -hE "seeds:|is gone|^[0-9]+: " r*.log || true
@@ -68,7 +69,7 @@ jobs:
           test -n "$bin"
           mkdir -p "$RUNNER_TEMP/stress"
           for i in $(seq 1 6); do
-            ( "$bin" --test-threads=2 > "$RUNNER_TEMP/stress/$i.log" 2>&1; echo "exit $?" >> "$RUNNER_TEMP/stress/$i.log" ) &
+            ( "$bin" --test-threads=2 > "$RUNNER_TEMP/stress/$i.log" 2>&1 || echo "exit 1" >> "$RUNNER_TEMP/stress/$i.log" ) &
           done
           wait
           grep -h "test result" "$RUNNER_TEMP"/stress/*.log | sed 's/finished in.*//' | sort | uniq -c

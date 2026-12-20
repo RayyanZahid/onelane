@@ -1,5 +1,5 @@
 {
   "name": "onelane",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "One git worktree per Claude Code session, and one lander that moves trunk. Needs the onelane binary on PATH."
 }

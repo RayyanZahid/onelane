@@ -25,6 +25,15 @@ const MAX_CAS_TRIES: usize = 3;
 /// Turn a branch that holds a merge commit into one plain commit with the same files. The reset goes
 /// to the trunk commit that was merged, so a trunk that moves in between is never undone.
 pub const FLATTEN: &str = "git merge {trunk} && git reset --soft \"$(git merge-base HEAD {trunk})\" && git commit";
+/// Put the files a session has now into one commit on top of `{landed}`, its landed commit. What it
+/// changed or took out since then is in that commit, and nobody else's work is touched.
+pub const RESTATE: &str = "git reset --soft {landed} && git commit";
+
+/// The session id of a worktree that Claude Code made for a subagent, from the name of its branch.
+pub fn nested_sid(branch: &str) -> String {
+    format!("sa{}", &sha1_hex(branch)[..8])
+}
+
 /// How `replay` marks a commit it cannot replay. A file name never starts this way in its list.
 const NOT_LINEAR: &str = "(commit ";
 
@@ -177,8 +186,9 @@ impl<'a> Lander<'a> {
                 return Err(format!("update-ref {full}: {}", o.err()));
             }
         }
+        let branch = rf.filter(|r| !r.starts_with("wip/") && self.rev(&format!("refs/heads/{r}")).is_some());
         let e = json!({
-            "entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "ref": wip, "head": head,
+            "entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "ref": wip, "head": head, "branch": branch,
             "seq": now_ns(), "t_submit": now(), "state": "queued", "tries": 0, "next_try_at": 0.0,
         });
         self.save(&e)?;
@@ -684,6 +694,96 @@ impl<'a> Lander<'a> {
         answer
     }
 
+    /// The newest commit that landed from this branch before `seq`, when `head` does not hold it any
+    /// more: Yes and the commit. `sids`: the sessions that may have submitted the branch.
+    fn gone(&self, sids: &[String], branch: &str, seq: u64, head: &str) -> (Answer, String) {
+        let mut mine: Vec<Value> = sids.iter().flat_map(|x| self.entries(Some(x))).filter(|x| u(x, "seq") < seq).collect();
+        mine.sort_by_key(|x| u(x, "seq"));
+        for x in mine.iter().rev() {
+            let (was, at) = (s(x, "branch"), s(x, "head"));
+            if !was.is_empty() && !branch.is_empty() && was != branch {
+                continue; // a session may submit several branches, and they need not hold each other
+            }
+            if s(x, "state") != "landed" {
+                match crate::wt::landed_commit(self.c, &at) {
+                    Answer::Yes => {}
+                    Answer::Unknown if self.g(&["cat-file", "-e", &at]).code != 1 => return (Answer::Unknown, at),
+                    _ => continue,
+                }
+            }
+            let record = std::fs::read_to_string(crate::wt::landed_record(self.c, &at)).unwrap_or_default();
+            let carriers = [at.clone(), s(x, "sha")].into_iter().chain(record.lines().map(|l| l.trim().to_string()));
+            if !carriers.filter(|k| !k.is_empty()).any(|k| self.is_ancestor(&k, head)) {
+                return (Answer::Yes, at);
+            }
+            // A commit that was on trunk when it was submitted can be older than the last real land.
+            if s(x, "note") != "already on trunk" {
+                return (Answer::No, at);
+            }
+        }
+        (Answer::No, String::new())
+    }
+
+    /// Would `new`, which is trunk with this entry, hold everything the session changed since `landed`?
+    /// Those changes are merged onto trunk for comparison, so a file or a line that was taken out counts.
+    fn whole(&self, landed: &str, tip: &str, head: &str, new: Option<&str>) -> Answer {
+        let new = match new {
+            Some(n) => n,
+            None => return Answer::No, // it conflicts
+        };
+        let m = self.g(&["merge-tree", "--write-tree", "--no-messages", &format!("--merge-base={landed}"), tip, head]);
+        let tree = self.g(&["rev-parse", "--verify", "-q", &format!("{new}^{{tree}}")]);
+        match m.code {
+            1 => Answer::No,
+            0 if tree.ok() => if m.text() == tree.text() { Answer::Yes } else { Answer::No },
+            _ => Answer::Unknown,
+        }
+    }
+
+    /// `head` on top of `tip`: the new commit, or None and the files that conflict.
+    fn put_on(&self, tip: &str, head: &str, done: Option<String>) -> Res<(Option<String>, Vec<String>)> {
+        let from = match done {
+            Some(d) => d,
+            None => self.go(&["merge-base", tip, head])?,
+        };
+        if from == tip { Ok((Some(head.to_string()), Vec::new())) } else { self.replay(tip, &from, head) }
+    }
+
+    /// The landed commit that the worktree at `path` has rewritten, when a rebase onto trunk would
+    /// lose what the session changed in it.
+    pub fn rewritten_in(&self, path: &str) -> Res<Option<String>> {
+        let head = git_must(path, &["rev-parse", "HEAD"])?;
+        let tip = self.rev(&self.c.trunk_ref()).ok_or_else(|| format!("trunk {} not found", self.c.trunk))?;
+        if self.is_ancestor(&head, &tip) {
+            return Ok(None);
+        }
+        let branch = git_in(path, &["symbolic-ref", "--short", "-q", "HEAD"]).text();
+        let sids = match branch.strip_prefix("s/") {
+            Some(x) => vec![x.to_string()],
+            None => vec![basename(&canon(path)), nested_sid(&branch)],
+        };
+        let (gone, landed) = self.gone(&sids, &branch, u64::MAX, &head);
+        if gone == Answer::No {
+            return Ok(None);
+        }
+        let done = self.newest_landed(&tip, &head)?;
+        let (new, _) = self.put_on(&tip, &head, done)?;
+        let whole = if gone == Answer::Yes { self.whole(&landed, &tip, &head, new.as_deref()) } else { Answer::Unknown };
+        match rules::turn(Answer::No, new.as_deref() != Some(tip.as_str()), gone, whole) {
+            Turn::Go => Ok(None),
+            Turn::Rewritten => Ok(Some(landed)),
+            _ => Err("git could not say whether a landed commit was rewritten here".to_string()),
+        }
+    }
+
+    /// Is an older entry of a session in this group that a newer one no longer holds? Only once the
+    /// older one has landed can the newer one be judged.
+    fn rewritten_within(&self, group: &[Value]) -> bool {
+        group.iter().enumerate().any(|(i, a)| {
+            group[i + 1..].iter().any(|b| s(a, "session") == s(b, "session") && !self.is_ancestor(&s(a, "head"), &s(b, "head")))
+        })
+    }
+
     /// Replay a FIFO group onto one candidate, gate once, advance main once.
     ///
     /// An entry that conflicts with trunk plus the entries ahead of it bounces alone. If the
@@ -693,6 +793,12 @@ impl<'a> Lander<'a> {
         let t_start = now();
         let mut group = group;
         let mut results: Vec<Value> = Vec::new();
+        if self.rewritten_within(&group) {
+            for e in group {
+                results.extend(self.land_group(vec![e])?);
+            }
+            return Ok(results);
+        }
         for _ in 0..MAX_CAS_TRIES {
             let old = self.rev(&self.c.trunk_ref()).ok_or_else(|| format!("trunk {} not found", self.c.trunk))?;
             let mut tip = old.clone();
@@ -715,17 +821,33 @@ impl<'a> Lander<'a> {
                     results.push(self.landed(e, &old, Vec::new(), t_start, 0.0, 1, Some("already on trunk")));
                     continue;
                 }
-                let mb = self.go(&["merge-base", &tip, &head])?;
-                let from = done.unwrap_or_else(|| mb.clone());
-                let (new, conflicts) = if from == tip { (Some(head.clone()), Vec::new()) } else { self.replay(&tip, &from, &head)? };
-                match rules::turn(self.newer_landed(e), new.as_deref() != Some(tip.as_str())) {
+                let (new, conflicts) = self.put_on(&tip, &head, done)?;
+                let branch = s(e, "branch");
+                let (gone, landed) = self.gone(&[s(e, "session"), nested_sid(&branch)], &branch, u(e, "seq"), &head);
+                let whole = match gone {
+                    Answer::Yes => self.whole(&landed, &tip, &head, new.as_deref()),
+                    _ => Answer::Unknown,
+                };
+                match rules::turn(self.newer_landed(e), new.as_deref() != Some(tip.as_str()), gone, whole) {
                     Turn::Go => {}
                     Turn::Overtaken => {
                         let why = "a newer submission of this session has landed, so this older one is not landed after it";
                         results.push(self.bounce(e, "overtaken", Vec::new(), why, t_start, 0.0));
                         continue;
                     }
-                    Turn::Unclear => return Err("git could not say whether a newer submission of this session has landed".to_string()),
+                    Turn::Rewritten => {
+                        let why = format!(
+                            "commit {} of this session has landed, and the branch no longer holds it: it was amended, dropped or \
+                             squashed. {} still differs from the files submitted, so nothing was landed",
+                            head_chars(&landed, 8), self.c.trunk
+                        );
+                        let files = self.changed(&landed, &head)?;
+                        let mut e = e.clone();
+                        e["rewrote"] = json!(landed);
+                        results.push(self.bounce(&e, "rewritten", files, &why, t_start, 0.0));
+                        continue;
+                    }
+                    Turn::Unclear => return Err("git could not say what else of this session has landed".to_string()),
                 }
                 match new {
                     None if conflicts.first().map_or(false, |x| x.starts_with(NOT_LINEAR)) => {
@@ -863,7 +985,7 @@ impl<'a> Lander<'a> {
 
     fn bounce(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str, t_start: f64, gate_s: f64) -> Value {
         let sid = s(e, "session");
-        let fix = self.bounce_fix(&sid, reason);
+        let fix = self.bounce_fix(&sid, reason, &s(e, "rewrote"));
         let bfile = self.bounce_file(&sid);
         let r = self.terminal(
             e,
@@ -879,7 +1001,7 @@ impl<'a> Lander<'a> {
         }
         let latest = json!({
             "session": sid, "entry_id": s(e, "entry_id"), "ref": s(e, "ref"), "head": s(e, "head"), "reason": reason,
-            "files": files, "detail": detail, "fix": fix, "bounced_at": now(), "resolved": false,
+            "files": files, "detail": detail, "fix": fix, "rewrote": s(e, "rewrote"), "bounced_at": now(), "resolved": false,
         });
         hist.push(latest.clone());
         let mut rec = latest;
@@ -891,8 +1013,12 @@ impl<'a> Lander<'a> {
         r
     }
 
-    fn bounce_fix(&self, sid: &str, reason: &str) -> String {
+    fn bounce_fix(&self, sid: &str, reason: &str, landed: &str) -> String {
         let resubmit = format!("onelane lander submit --session {sid}");
+        if reason == "rewritten" {
+            return format!("in the session worktree: {} && {resubmit}   (to keep what {} has: git rebase {})",
+                RESTATE.replace("{landed}", landed), self.c.trunk, self.c.trunk);
+        }
         if reason == "merge_commit" {
             return format!("in the session worktree: {} && {resubmit}", FLATTEN.replace("{trunk}", &self.c.trunk));
         }

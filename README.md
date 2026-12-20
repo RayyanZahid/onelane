@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.6.1`.
+Check the install with `onelane version`. It prints `onelane 0.6.2`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -291,6 +291,8 @@ The reason `main_dirty_overlap` means your main checkout has uncommitted edits t
 The reason `merge_commit` means the branch holds a merge commit, which the lander can't replay. The bounce shows how to turn the branch into one plain commit with the same files. Don't rebase it, because a rebase drops the merge commit and any work only it holds.
 
 The reason `overtaken` means a newer submission from the same session landed while this one was waiting, and this one would still have changed trunk. Landing it could bring back something the session has since taken out. Its commits stay on the branch named in `ref`, so cherry-pick any you still want.
+
+The reason `rewritten` means the session amended, dropped or squashed a commit after it had landed, and trunk still differs from the files the session submitted. Suppose a commit lands with a file you didn't want, and you amend the file out. The amended commit adds nothing to trunk, and the file is still there. To land your files as they are now, run `git reset --soft <landed commit> && git commit`; the bounce gives the id. The new commit holds only what changed since the land, so check it with `git show --stat`. To keep what trunk has, run `git rebase <trunk>`. `onelane wt sync` stops with the same advice, because a rebase would drop the amended commit. If trunk already matches the files you submitted, the rewritten commit counts as landed and nothing bounces.
 
 The reason `gate_failed` means a gate refused the commit. The detail field says which one.
 
@@ -492,11 +494,11 @@ The credential check is small. Add your own scanner as a gate command if you nee
 
 ## What is proven, and what is tested?
 
-The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean, its commit and branch are both on trunk, nobody locked it and no process is running in it, and that an unclear answer keeps it. It proves that a replay starts after the session's newest landed commit, and that an older submission never adds anything to trunk after a newer one from the same session. It also proves that the spare is reset only when nobody has used it and it holds no work, and that it is handed out only when it is clean and on trunk's commit. The program runs the same functions that were proven.
+The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean, its commit and branch are both on trunk, nobody locked it and no process is running in it, and that an unclear answer keeps it. It proves that a replay starts after the session's newest landed commit, that an older submission never adds anything to trunk after a newer one from the same session, and that a session which rewrote a landed commit is told so unless trunk holds the state it submitted. It also proves that the spare is reset only when nobody has used it and it holds no work, and that it is handed out only when it is clean and on trunk's commit. The program runs the same functions that were proven.
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 38 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 43 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 
