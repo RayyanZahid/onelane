@@ -1,10 +1,10 @@
 name: model
 # The TLA+ model of the landing queue. It takes longer than the other checks, so it runs only when
-# the model or the lander changes, or when someone starts it by hand.
+# the model or the code it describes changes, or when someone starts it by hand.
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["model/**", "src/lander.rs", "src/rules.rs", ".github/workflows/model.yml"]
+    paths: ["model/**", "src/lander.rs", "src/rules.rs", "src/hook.rs", "src/wt.rs", ".github/workflows/model.yml"]
 
 # Like ci.yml: GitHub's hosted machines only. Never add a self-hosted runner to this public repository.
 permissions:

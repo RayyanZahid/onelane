@@ -606,7 +606,12 @@ pub fn landed_record(c: &Cfg, commit: &str) -> String {
 }
 
 fn on_trunk(c: &Cfg, commit: &str) -> Answer {
-    match git_in(&c.main, &["merge-base", "--is-ancestor", commit, &c.trunk_ref()]).code {
+    held_by(&c.main, commit, &c.trunk_ref())
+}
+
+/// Does the history of `of` hold `commit`?
+pub fn held_by(main: &str, commit: &str, of: &str) -> Answer {
+    match git_in(main, &["merge-base", "--is-ancestor", commit, of]).code {
         0 => Answer::Yes,
         1 => Answer::No,
         _ => Answer::Unknown,
@@ -649,25 +654,33 @@ fn branch_exists(c: &Cfg, branch: &str) -> bool {
     git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).code != 1
 }
 
-/// Delete a branch whose commits have landed, or that a person gave up. Err says why it stays. git is
-/// given the commit that was checked, so a commit that reaches the branch after the check keeps it.
+/// Delete a branch whose commits have landed, or that a person gave up. Err says why it stays.
 fn delete_branch(c: &Cfg, branch: &str, forced: bool) -> Res<()> {
+    delete_branch_if(&c.main, branch, forced, |at| landed_commit(c, at), &c.trunk)
+}
+
+/// Delete a branch when `safe` says yes to the commit it points at: `trunk` holds it. git is given
+/// that commit, so one that reaches the branch after the check keeps it.
+///
+/// `git branch -D` is not used. It names no commit, and it replaces `.git/config` every time. On
+/// Windows any other git that reads the file at that moment fails with "Permission denied".
+pub fn delete_branch_if(main: &str, branch: &str, forced: bool, safe: impl Fn(&str) -> Answer, trunk: &str) -> Res<()> {
     let name = format!("refs/heads/{branch}");
-    let at = git_must(&c.main, &["rev-parse", "--verify", "-q", &name])?;
+    let at = git_must(main, &["rev-parse", "--verify", "-q", &name])?;
     // `git branch -D` looks for this itself, and `git update-ref` does not.
-    let used = registered(&c.main)?.values().any(|r| r.branch.as_deref() == Some(branch));
-    if !rules::may_delete_branch(landed_commit(c, &at), used, forced) {
+    let used = registered(main)?.values().any(|r| r.branch.as_deref() == Some(branch));
+    if !rules::may_delete_branch(safe(&at), used, forced) {
         return Err(if used {
             format!("{branch} is checked out in another worktree")
         } else {
-            format!("{branch} is not contained in {} (unlanded work kept)", c.trunk)
+            format!("{branch} is not contained in {trunk} (unlanded work kept)")
         });
     }
-    git_must(&c.main, &["update-ref", "--no-deref", "-d", &name, &at])?;
-    // The branch's settings go too. git rewrites the file even when there are none, so ask first.
+    git_must(main, &["update-ref", "--no-deref", "-d", &name, &at])?;
+    // The branch's settings go too. Removing them replaces the file, so only when there are any.
     let mine = format!("branch.{branch}.");
-    if git_in(&c.main, &["config", "--local", "--name-only", "--list"]).raw().lines().any(|l| l.starts_with(&mine)) {
-        let _ = git_in(&c.main, &["config", "--local", "--remove-section", &format!("branch.{branch}")]);
+    if git_in(main, &["config", "--local", "--name-only", "--list"]).raw().lines().any(|l| l.starts_with(&mine)) {
+        let _ = git_in(main, &["config", "--local", "--remove-section", &format!("branch.{branch}")]);
     }
     Ok(())
 }

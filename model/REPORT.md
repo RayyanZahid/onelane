@@ -8,7 +8,7 @@ Checked on 2026-12-20 on GitHub's hosted Ubuntu runners, with TLC release v1.8.0
 
 ## How do you run it?
 
-The `model` workflow runs when a pull request changes `model/`, `src/lander.rs`, `src/rules.rs` or the workflow, and when you start it by hand. On Linux x64 you can also run `sh model/check.sh`. The top of that file lists its options.
+The `model` workflow runs when a pull request changes `model/`, `src/lander.rs`, `src/rules.rs`, `src/hook.rs`, `src/wt.rs` or the workflow, and when you start it by hand. On Linux x64 you can also run `sh model/check.sh`. The top of that file lists its options.
 
 - [`OneLane.tla`](OneLane.tla) is the model.
 - [`check.py`](check.py) names every run and what it must show.
@@ -79,7 +79,7 @@ The cases can see faults too. On 0.4.0, 35 of the 37 differ, and the other two d
 
 **7. The sweep uses an old answer about who is alive. Low.** It lists every worktree once and may then spend minutes on the first ones. The check for processes inside the folder still protects a session that is running there.
 
-**8. Most state files are not forced to disk. Low.** `src/util.rs:251` writes and renames without a sync, so a power cut can lose a queue entry. Landing records are synced.
+**8. Most state files are not forced to disk. Low.** `src/util.rs:289` writes and renames without a sync, so a power cut can lose a queue entry. Landing records are synced.
 
 **9. A merge whose number was never written down is trusted for five minutes only. Low.** The lander writes the number of its `git merge` right after it starts it (`src/lander.rs:746`). If the lander dies in the instant between the two, the next one waits five minutes and then goes on, because nothing can say whether that merge still runs.
 

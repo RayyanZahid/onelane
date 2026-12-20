@@ -2574,6 +2574,28 @@ fn a_branch_goes_with_its_settings_unless_a_worktree_is_on_it() {
     git(&other, &["rev-parse", "--verify", "HEAD"]);
 }
 
+/// On Windows a git that reads `.git/config` fails while another process puts a new file in its place.
+#[test]
+fn deleting_a_branch_leaves_the_git_config_alone() {
+    let e = setup("configalone");
+    let (sid, path) = session(&e, "fc000015");
+    let other = e.dir.join("other");
+    git(&e.main, &["worktree", "add", "-q", "-b", "worktree-other", &other.to_string_lossy()]);
+    let config = e.main.join(".git/config");
+    let long_ago = SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&config).unwrap().set_modified(long_ago).unwrap();
+    let before = std::fs::metadata(&config).unwrap().modified().unwrap();
+
+    let (_, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!((&v["ok"], &v["branch_deleted"]), (&Value::from(true), &Value::from(true)), "{v}");
+    let input = serde_json::json!({"cwd": e.main.to_string_lossy(), "worktree_path": other.to_string_lossy()}).to_string();
+    let (code, out) = run(&e, &e.main, &["hook", "worktree-remove"], &[], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    assert!(!path.exists() && !other.exists());
+    assert_eq!(git(&e.main, &["for-each-ref", "--format=%(refname)", "refs/heads"]), "refs/heads/main");
+    assert_eq!(std::fs::metadata(&config).unwrap().modified().unwrap(), before, "nothing replaced the file");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_commit_that_reaches_a_branch_during_its_delete_is_kept() {

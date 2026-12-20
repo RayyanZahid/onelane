@@ -19,6 +19,7 @@ onelane removes the sharing. Each session works in its own worktree on its own b
 - A bounce notice stays until the work it is about has landed or the session has replaced it.
 - The lander waits for a merge that an earlier lander left running, however long it takes.
 - A commit that reaches a branch just before onelane deletes it keeps the branch.
+- On Windows, removing a worktree no longer makes other git commands fail with "Permission denied" on `.git/config`.
 
 ### 0.7.0
 

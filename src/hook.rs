@@ -729,7 +729,7 @@ pub fn worktree_remove() -> i32 {
         return 1;
     }
     let name = basename(&path);
-    let _ = git_in(&main, &["branch", "-d", &format!("worktree-{name}")]); // only if merged
+    let _ = wt::delete_branch_if(&main, &format!("worktree-{name}"), false, |at| wt::held_by(&main, at, "HEAD"), "HEAD");
     0
 }
 
