@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.6.0`.
+Check the install with `onelane version`. It prints `onelane 0.6.1`.
 
 To build it yourself, install Rust and run this in the repository.
 
