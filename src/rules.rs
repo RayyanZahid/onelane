@@ -236,6 +236,33 @@ pub fn stop(clean: Answer, blocked_already: bool, head: Answer, handled: bool) -
     }
 }
 
+/// The settings file, which names the gates a land must pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settings {
+    /// There is no file, so the defaults hold.
+    Absent,
+    Good,
+    /// It exists and can't be used. Nothing lands, because its gates are not known.
+    Broken,
+}
+
+/// `exists`: whether the file is there. `sound`: it was read, and its landing settings have the right types.
+pub fn settings(exists: Answer, sound: bool) -> (r: Settings)
+    ensures
+        r is Absent <==> exists is No,
+        r is Good <==> (exists is Yes && sound),
+{
+    match exists {
+        Answer::No => Settings::Absent,
+        Answer::Unknown => Settings::Broken,
+        Answer::Yes => if sound {
+            Settings::Good
+        } else {
+            Settings::Broken
+        },
+    }
+}
+
 /// May an entry that could not land now be tried again? Otherwise it bounces.
 pub fn may_retry(tries_so_far: u64, max_tries: u64) -> (r: bool)
     ensures

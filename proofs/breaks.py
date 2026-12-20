@@ -25,6 +25,8 @@ BREAKS = {
     "spare-with-work-reset": ("            None => true,\n            Some(_) => false,", "            None => true,\n            Some(_) => true,"),
     "dirty-spare-handed-out": ("            Answer::Yes => true,\n            _ => false,\n        },\n        _ => false,", "            Answer::Yes => true,\n            _ => false,\n        },\n        _ => true,"),
     "old-spare-handed-out": ("            Answer::Yes => true,\n            _ => false,\n        },", "            Answer::Yes => true,\n            _ => true,\n        },"),
+    "unreadable-settings-absent": ("Answer::Unknown => Settings::Broken,", "Answer::Unknown => Settings::Absent,"),
+    "broken-settings-good": ("        } else {\n            Settings::Broken\n        },", "        } else {\n            Settings::Good\n        },"),
     "one-retry-too-many": ("max_tries - tries_so_far > 1", "max_tries - tries_so_far >= 1"),
     "landed-without-proof": ("match on_trunk {\n        Answer::Yes => true,\n        _ => false,", "match on_trunk {\n        Answer::Yes => true,\n        _ => true,"),
 }

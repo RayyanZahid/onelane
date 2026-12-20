@@ -311,7 +311,7 @@ Before version 0.4, gate commands ran in the main checkout, which still holds th
 
 ## Settings
 
-onelane works with no settings. To change a default, add `.onelane.json` to the root of your main checkout.
+onelane works with no settings. To change a default, add `.onelane.json` to the root of your main checkout. If that file doesn't parse, or a setting that decides what may land has the wrong type, onelane stops with an error, nothing lands, and queued submissions wait until you fix it.
 
 ```json
 {
