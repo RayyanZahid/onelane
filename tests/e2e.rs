@@ -1657,6 +1657,116 @@ fn a_spare_takes_new_copies_when_only_they_changed() {
     assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "KEY=newer\n");
 }
 
+// ------------------------------------------------------------------ worktrees Claude Code makes for subagents
+
+/// What Claude Code does for a subagent with `isolation: "worktree"` when no WorktreeCreate hook is set.
+fn claude_worktree(parent: &Path, name: &str) -> PathBuf {
+    let path = parent.join(".claude").join("worktrees").join(name);
+    git(parent, &["worktree", "add", "-q", "-b", &format!("worktree-{name}"), &path.to_string_lossy(), "HEAD"]);
+    path
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !ready() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_subagent_in_a_worktree_claude_code_made_lands_its_commits() {
+    let e = setup("nestedland");
+    let (_, parent) = session(&e, "caca0001");
+    let ps = parent.to_string_lossy().to_string();
+    let ms = e.main.to_string_lossy().to_string();
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str()), ("ONELANE_SESSION_ID", "caca0001")];
+    let hook = |at: &Path, which: &str, again: bool| {
+        let input = serde_json::json!({"cwd": at.to_string_lossy(), "stop_hook_active": again}).to_string();
+        run(&e, at, &["hook", which], &env, Some(&input))
+    };
+
+    let child = claude_worktree(&parent, "agent-a1");
+    std::fs::write(child.join("sub.txt"), "from the subagent\n").unwrap();
+    let (_, out) = hook(&child, "subagent-stop", false);
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    assert_eq!(v["decision"], "block", "it is asked to commit: {v}");
+    assert_eq!(hook(&child, "subagent-stop", true).1.trim(), "", "and asked once only");
+
+    git(&child, &["add", "-A"]);
+    git(&child, &["commit", "-q", "-m", "subagent work"]);
+    assert_eq!(hook(&child, "subagent-stop", true).1.trim(), "");
+    wait_for("the land", || e.main.join("sub.txt").is_file());
+    // "sa" and the first eight digits of the SHA-1 of "worktree-agent-a1".
+    assert!(e.main.join(".git/onelane/entries/saf7620e06/1.json").is_file());
+
+    // A subagent without a worktree works in the session's, where unfinished changes are the session's.
+    std::fs::write(parent.join("half.txt"), "half\n").unwrap();
+    assert_eq!(hook(&parent, "subagent-stop", false).1.trim(), "");
+
+    // Any other worktree, and the main checkout, are left alone by both hooks.
+    let deeper = parent.join(".claude").join("worktrees").join("group").join("deep");
+    let in_main = e.main.join(".claude").join("worktrees").join("agent-m1");
+    for (i, at) in [e.dir.join("elsewhere"), deeper, in_main].iter().enumerate() {
+        git(&e.main, &["worktree", "add", "-q", "-b", &format!("other-{i}"), &at.to_string_lossy(), "main"]);
+    }
+    for at in [e.dir.join("elsewhere"), parent.join(".claude/worktrees/group/deep"), e.main.join(".claude/worktrees/agent-m1"), e.main.clone(), e.main.join("out")] {
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("stray.txt"), "stray\n").unwrap();
+        for which in ["subagent-stop", "stop"] {
+            let (code, out) = hook(&at, which, false);
+            assert_eq!((code, out.trim()), (0, ""), "{which} in {}", at.display());
+        }
+    }
+    let queued = std::fs::read_dir(e.main.join(".git/onelane/entries")).unwrap().count();
+    assert_eq!(queued, 1, "only the subagent submitted anything");
+}
+
+#[test]
+fn a_subagents_bounce_reaches_the_session_that_started_it() {
+    let e = setup("nestedbounce");
+    let (_, parent) = session(&e, "caca0002");
+    let ps = parent.to_string_lossy().to_string();
+    let ms = e.main.to_string_lossy().to_string();
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str()), ("ONELANE_SESSION_ID", "caca0002")];
+    let hook = |at: &Path, which: &str| {
+        let input = serde_json::json!({"cwd": at.to_string_lossy()}).to_string();
+        run(&e, at, &["hook", which], &env, Some(&input)).1.trim().to_string()
+    };
+    let bounced = |sid: &str| e.main.join(".git/onelane/bounces").join(format!("{sid}.json")).is_file();
+
+    let a = claude_worktree(&parent, "agent-a1");
+    let b = claude_worktree(&parent, "agent-b2");
+    commit(&a, "a.txt", "one\nSUBAGENT\nthree\n", "edit a");
+    commit(&b, "b2.txt", "b\n", "work");
+    commit(&e.main, "a.txt", "one\nTRUNK\nthree\n", "trunk edits the same line");
+    git(&b, &["merge", "-q", "--no-ff", "-m", "merge main", "main"]);
+    commit(&e.main, "later.txt", "x\n", "trunk moves on");
+    assert_eq!(hook(&a, "subagent-stop"), "");
+    wait_for("the conflict", || bounced("saf7620e06"));
+
+    assert_eq!(hook(&parent, "post-tool"), "", "a tool call of another subagent must not take it in");
+    let text = hook(&parent, "prompt");
+    for want in ["LANDING BOUNCE for a subagent", "worktree-agent-a1", "conflict", "a.txt", "wt sync --path", "--session saf7620e06 --ref worktree-agent-a1"] {
+        assert!(text.contains(want), "{want} is missing: {text}");
+    }
+    assert_eq!(hook(&parent, "prompt"), "", "it is shown once");
+
+    assert_eq!(hook(&b, "subagent-stop"), "");
+    wait_for("the merge commit bounce", || bounced("sab0d850e3"));
+    let text = hook(&parent, "prompt");
+    assert!(text.contains("merge_commit") && text.contains("reset --soft") && text.contains("worktree-agent-b2"), "{text}");
+    assert!(!text.contains("wt sync") && !text.contains("worktree-agent-a1"), "a rebase would drop the merge: {text}");
+
+    // The steps it names work.
+    git(&b, &["merge", "-q", "-m", "m", "main"]);
+    let base = git(&b, &["merge-base", "HEAD", "main"]);
+    git(&b, &["reset", "-q", "--soft", &base]);
+    git(&b, &["commit", "-q", "-m", "flat"]);
+    let (_, v) = run(&e, &parent, &["lander", "submit", "--session", "sab0d850e3", "--ref", "worktree-agent-b2", "--wait"], &env, None);
+    assert!(v.contains("\"state\":\"landed\""), "{v}");
+}
+
 // ------------------------------------------------------------------ a lock shared with another program
 
 /// Takes the lock the way a Python program does: one byte with msvcrt on Windows, flock elsewhere.
@@ -1683,14 +1793,6 @@ if mode == "hold":
     while not os.path.exists(out + ".go") and time.time() < end:
         time.sleep(0.05)
 "#;
-
-fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let t0 = Instant::now();
-    while !ready() {
-        assert!(t0.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
 
 fn python() -> &'static str {
     let works = |p: &str| Command::new(p).args(["-c", "pass"]).status().map_or(false, |s| s.success());
