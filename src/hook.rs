@@ -785,7 +785,14 @@ pub fn worker_remove(job_text: &str) -> i32 {
     if job["children_only"].as_bool() == Some(true) {
         return 0;
     }
-    let res = wt::remove(&c, Some(&sid), job["wt"].as_str(), false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
+    let mut res = json!({});
+    for _ in 0..6 {
+        res = wt::remove(&c, Some(&sid), job["wt"].as_str(), false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
+        if !res["reason"].as_str().map_or(false, |r| r.starts_with("in use")) {
+            break;
+        }
+        sleep(5.0); // claude can take a while to exit
+    }
     log(&c, json!({"event": "removed", "sid": sid, "result": res}));
     0
 }

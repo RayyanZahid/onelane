@@ -1984,3 +1984,50 @@ fn an_older_submission_does_not_land_after_a_newer_one() {
         }
     }
 }
+
+#[test]
+fn a_worktree_with_a_process_in_it_is_kept() {
+    let e = setup("inuse");
+    let (_, parent) = session(&e, "fa000006");
+    let (ps, ms) = hook_env(&e, &parent);
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+    let input = serde_json::json!({"cwd": ps, "session_id": "claude-9", "name": "bg"}).to_string();
+    let (code, out) = run(&e, &parent, &["hook", "worktree-create"], &env, Some(&input));
+    assert_eq!(code, 0, "{out}");
+    let child = PathBuf::from(hook_out(&out));
+    std::fs::create_dir_all(child.join("out")).unwrap();
+    std::fs::write(child.join("out").join("log.txt"), "still writing\n").unwrap();
+    // This reads commands from its stdin until that closes.
+    let mut live = Command::new("git").args(["cat-file", "--batch"]).current_dir(child.join("out")).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+
+    let end = serde_json::json!({"cwd": ps, "reason": "other"}).to_string();
+    run(&e, &parent, &["hook", "session-end"], &env, Some(&end));
+    wait_for("the parent's worktree to go", || !parent.exists());
+    assert!(child.join("out").join("log.txt").is_file(), "the session ended, and the one it started still runs");
+    let (_, out) = run(&e, &e.main, &["wt", "sweep", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+    assert!(out.contains("in use") && child.join("out").join("log.txt").is_file(), "{out}");
+
+    drop(live.stdin.take());
+    live.wait().unwrap();
+    let (code, v) = onelane(&e, &["wt", "remove", "--path", &child.to_string_lossy()]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!child.exists());
+}
+
+#[test]
+fn a_locked_worktree_is_kept() {
+    let e = setup("locked");
+    let (sid, path) = session(&e, "fa000007");
+    git(&e.main, &["worktree", "lock", "--reason", "on purpose", &path.to_string_lossy()]);
+    for force in [false, true] {
+        let mut args = vec!["wt", "remove", "--session", &sid];
+        args.extend(force.then_some("--force"));
+        let (code, v) = onelane(&e, &args);
+        assert!(code == 1 && v["reason"].as_str().unwrap().starts_with("locked"), "{v}");
+    }
+    let (_, out) = run(&e, &e.main, &["wt", "sweep", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+    assert!(out.contains("locked with"), "{out}");
+    assert!(path.join("a.txt").is_file());
+    git(&e.main, &["worktree", "unlock", &path.to_string_lossy()]);
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+}

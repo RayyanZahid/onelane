@@ -1,5 +1,6 @@
 //! Shared helpers: git calls, JSON files, paths, process checks, the single-instance lock.
 
+use crate::rules::Answer;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -348,6 +349,95 @@ pub fn pid_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM: it exists
+}
+
+/// This process and every process above it. Whoever asks for a removal may stand in the folder.
+#[cfg(unix)]
+fn own_line(parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
+    let mut line = vec![std::process::id()];
+    while let Some(p) = parent_of(line[line.len() - 1]).filter(|p| *p > 1 && !line.contains(p)) {
+        line.push(p);
+    }
+    line
+}
+
+/// Does another process have its working folder in `dir`? Processes of other users can't be seen.
+#[cfg(target_os = "linux")]
+pub fn in_use(dir: &str) -> Answer {
+    let own = own_line(|p| {
+        let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    });
+    let procs = match std::fs::read_dir("/proc") {
+        Ok(d) => d,
+        Err(_) => return Answer::Unknown,
+    };
+    let dir = canon(dir);
+    let pids = procs.flatten().filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok());
+    let mut cwds = pids.filter(|p| !own.contains(p)).filter_map(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok());
+    if cwds.any(|c| c.starts_with(&dir)) {
+        Answer::Yes
+    } else {
+        Answer::No
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn in_use(dir: &str) -> Answer {
+    let list = |program: &str, args: &[&str]| {
+        let o = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned()).filter(|t| !t.is_empty())
+    };
+    // lsof exits 1 when it could not look at every process, so its output decides.
+    let (parents, cwds) = match (list("ps", &["-axo", "pid=,ppid="]), list("lsof", &["-w", "-n", "-P", "-d", "cwd", "-F", "pn"])) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Answer::Unknown,
+    };
+    let own = own_line(|p| {
+        parents.lines().find_map(|l| {
+            let mut w = l.split_whitespace().filter_map(|x| x.parse::<u32>().ok());
+            if w.next() == Some(p) { w.next() } else { None }
+        })
+    });
+    let dir = canon(dir);
+    let mut pid = 0;
+    for l in cwds.lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse().unwrap_or(0);
+        } else if l.strip_prefix('n').map_or(false, |c| Path::new(c).starts_with(&dir)) && !own.contains(&pid) {
+            return Answer::Yes;
+        }
+    }
+    Answer::No
+}
+
+/// Windows doesn't say which process it is. It refuses to open a process's working folder for
+/// deleting, so this asks for that on each folder and deletes nothing.
+#[cfg(windows)]
+pub fn in_use(dir: &str) -> Answer {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const SHARE_ALL: u32 = 7;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000; // needed to open a folder
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut answer = Answer::No;
+    let mut stack = vec![std::path::PathBuf::from(dir)];
+    while let Some(d) = stack.pop() {
+        let open = std::fs::OpenOptions::new().access_mode(DELETE).share_mode(SHARE_ALL).custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT).open(&d);
+        match open {
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(32) => return Answer::Yes, // ERROR_SHARING_VIOLATION
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => answer = Answer::Unknown,
+        }
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir && !crate::wt::is_link(&e.path().to_string_lossy()) {
+                stack.push(e.path());
+            }
+        }
+    }
+    answer
 }
 
 /// Run a shell command with a time limit. Returns (exit code, stdout + stderr).

@@ -38,6 +38,8 @@ pub fn landed(ancestor: Answer, recorded: Answer) -> (r: Answer)
 /// What is known about one worktree.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
+    /// Somebody asked git to keep it, with `git worktree lock`.
+    pub locked: bool,
     /// The folder is on disk.
     pub exists: bool,
     /// `git status` lists nothing.
@@ -52,6 +54,7 @@ pub struct Facts {
 
 /// Deleting this worktree and its branch loses nothing.
 pub open spec fn nothing_to_lose(f: Facts) -> bool {
+    &&& !f.locked
     &&& f.exists ==> f.clean is Yes && f.head_known
     &&& f.head_known ==> f.head is Yes
     &&& f.branch matches Some(b) ==> b is Yes
@@ -60,6 +63,9 @@ pub open spec fn nothing_to_lose(f: Facts) -> bool {
 /// Why a worktree stays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Keep {
+    Locked,
+    InUse,
+    UseUnknown,
     Dirty,
     StatusUnreadable,
     BranchUnlanded,
@@ -76,6 +82,9 @@ pub fn keep_reason(f: Facts) -> (r: Option<Keep>)
         r == Some(Keep::Dirty) ==> f.exists && f.clean is No,
         r == Some(Keep::BranchUnlanded) ==> f.branch == Some(Answer::No),
 {
+    if f.locked {
+        return Some(Keep::Locked);
+    }
     if f.exists {
         match f.clean {
             Answer::No => return Some(Keep::Dirty),
@@ -98,6 +107,28 @@ pub fn keep_reason(f: Facts) -> (r: Option<Keep>)
         Some(Keep::HeadUnknown)
     } else {
         None
+    }
+}
+
+/// The last word before a folder is deleted. `in_use`: a process is working in it. Force gives up the
+/// work in it, but a lock holds until a person takes it off.
+pub fn removal(f: Facts, in_use: Answer, forced: bool) -> (r: Option<Keep>)
+    ensures
+        r is None <==> !f.locked && (forced || (nothing_to_lose(f) && in_use is No)),
+{
+    if f.locked {
+        return Some(Keep::Locked);
+    }
+    if forced {
+        return None;
+    }
+    match keep_reason(f) {
+        Some(k) => Some(k),
+        None => match in_use {
+            Answer::No => None,
+            Answer::Yes => Some(Keep::InUse),
+            Answer::Unknown => Some(Keep::UseUnknown),
+        },
     }
 }
 
@@ -133,6 +164,8 @@ pub enum Sweep {
     Live,
     /// No process is recorded and it was used recently.
     Recent,
+    /// Somebody locked it with git.
+    Locked,
     Dirty,
     Unreadable,
     /// The branch holds commits trunk lacks: the lander gets them.
@@ -162,6 +195,7 @@ pub fn sweep(spare: bool, alive: Option<bool>, recent: bool, f: Facts) -> (r: Sw
     }
     match keep_reason(f) {
         None => Sweep::Remove,
+        Some(Keep::Locked) => Sweep::Locked,
         Some(Keep::Dirty) => Sweep::Dirty,
         Some(Keep::StatusUnreadable) => Sweep::Unreadable,
         Some(Keep::BranchUnlanded) => Sweep::Unlanded,
