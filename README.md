@@ -199,9 +199,11 @@ Next, register the hooks. Add this to `~/.claude/settings.json`, or merge it int
 
 The first four hooks do nothing in a session you started without onelane. This repository also ships the same hooks as a Claude Code plugin in `hooks/hooks.json`. The plugin install path has had no test yet, so the settings file is the sure route.
 
-The last three are optional and work together. Claude Code makes a worktree of its own for a subagent set to `isolation: "worktree"`, for `claude --worktree` and for a background session. Without these hooks, onelane never sees that worktree. Its branch never lands, and in a session it leaves a `.claude/` folder that keeps the Stop hook asking for a commit.
+The last three are optional. Claude Code makes a worktree of its own for a subagent set to `isolation: "worktree"`, for `claude --worktree` and for a background session.
 
-With them, onelane makes the worktree instead, as an ordinary session worktree branched from where the caller is. When a subagent finishes, the SubagentStop hook does for it what the Stop hook does for a session. It asks the subagent to commit any uncommitted change, then submits the commits to the lander. When the session that started the subagent ends, onelane removes the subagent's worktree once its work has landed. For `claude --worktree`, onelane lands committed work when Claude Code removes the worktree, and keeps the worktree if it holds uncommitted changes.
+You can register `SubagentStop` without the two worktree hooks. Claude Code then keeps making each subagent's worktree itself, in `.claude/worktrees/` inside the session's worktree, and the hook lands the subagent's commits from there. Add `.claude/worktrees/` to `.gitignore`, or the Stop hook will keep asking the session to commit it. If a subagent's submission bounces, the session that started it sees the bounce at your next prompt, with the steps to fix it. The hook ignores a subagent that has no worktree of its own, because it shares the session's files.
+
+With all three, onelane makes the worktree instead, as an ordinary session worktree branched from where the caller is. When a subagent finishes, the SubagentStop hook does for it what the Stop hook does for a session. It asks the subagent to commit any uncommitted change, then submits the commits to the lander. When the session that started the subagent ends, onelane removes the subagent's worktree once its work has landed. For `claude --worktree`, onelane lands committed work when Claude Code removes the worktree, and keeps the worktree if it holds uncommitted changes.
 
 The two worktree hooks act in every repository. In a repository where you never ran `onelane init`, they do what Claude Code would have done itself.
 
@@ -213,9 +215,13 @@ We checked this against Claude Code 2.1.333 on a real session. A subagent that w
 onelane start
 ```
 
-That creates a worktree, starts `claude` inside it and sets the environment the hooks look for. Any other argument goes straight to `claude`, so `onelane start --model opus` works.
+That creates a worktree, starts `claude` inside it and sets the environment the hooks look for. `onelane start` reads its own flags (`--full`, `--spare`, `--no-spare`, `--session`, `--repo`) and the resume flags described below. Every other argument reaches `claude` exactly as you gave it, including quotes, newlines and empty strings, so `onelane start --model opus` works. onelane reads nothing after a `--`, so put a prompt there if its text could look like a flag.
+
+On Windows, an npm install of Claude Code puts a `claude.cmd` file on your `PATH`, and `cmd.exe` can't pass a newline. onelane reads that file and starts the program it points at.
 
 A new worktree gets what it needs from the main checkout. Folders like `.venv` and `node_modules` are linked, so they aren't installed twice. `.env` is copied, so a session can change it without touching main or the other sessions. Any untracked file your `.worktreeinclude` lists is copied too. That's the same file Claude Code reads, one gitignore-style pattern per line, such as `.env.local` or `certs/`. Then the `setup` commands from your settings run in the new worktree.
+
+To give each session more environment variables, list them in the `env` setting. A value can use `{main}`, `{worktree}`, `{sid}` (the short id in the worktree's name) and `{session_id}` (the id Claude Code uses). onelane's own variables win over a setting with the same name.
 
 Each session also gets its own block of ten ports. `onelane start` sets `ONELANE_PORT` to the first one, so start a dev server on `$ONELANE_PORT` and two sessions never fight over a port. The block is freed when the worktree is removed.
 
@@ -226,6 +232,37 @@ From there you work as usual. The flow goes like this.
 3. The lander replays the commits onto trunk with `git merge-tree`, which needs no checkout. It then runs the gates.
 4. The lander advances your main checkout with `git merge --ff-only`. The branch and the files on disk move together.
 5. When the session ends and all its work has landed, the SessionEnd hook removes the worktree.
+
+## Resume a session
+
+```
+onelane start -c                  the newest session
+onelane start -r                  choose from a list of the newest 20
+onelane start -r <id>             the session with that id
+onelane start -r "<words>"        the session whose title holds those words
+```
+
+`--continue` and `--resume` do the same as `-c` and `-r`. Claude Code lists only the sessions that started in the current folder. onelane looks in the main checkout and in every session worktree, and then opens the session in the folder it started in.
+
+When several titles match your words, you get the list. A session that started in the main checkout goes on there, outside onelane. If the session's worktree has been removed, onelane makes it again from trunk at the same path. `-c` takes the session that was written to last, even when it is still open in another terminal, so use `-r` when several are running.
+
+If you pass `--session` as well, you have chosen the worktree yourself, and the resume flags go to `claude` unchanged.
+
+## Keep a worktree ready
+
+In a large repository the checkout can take many seconds. onelane can keep one spare worktree ready, so a new session starts at once.
+
+```
+onelane start --spare
+```
+
+This uses the spare if there is one and makes a worktree as usual if there isn't. Two minutes later it makes the next spare in the background. Set `"spare": true` to do this on every start, and pass `--no-spare` to skip it once. A start with `--full`, `--session`, `--session-id` or a resume flag never uses the spare.
+
+`onelane wt spare fill` makes the spare by hand, and `onelane wt spare take` hands it out and prints its path and session id.
+
+Before a spare is handed out, onelane brings it to trunk, copies `.env` and the like again, and runs the `setup` commands again if trunk or those files have changed. So a setup command must be safe to run twice in one worktree. onelane then checks that the worktree is clean and on trunk's commit. It leaves a spare alone if anyone has edited it, committed in it or opened a session in it, and you get a fresh worktree. The sweep skips the spare.
+
+A new worktree that already holds untracked files can't be a spare. `onelane wt spare fill` names those files, and makes no other spare until you remove that worktree.
 
 ## How should a session commit?
 
@@ -307,10 +344,51 @@ onelane works with no settings. To change a default, add `.onelane.json` to the 
 | `gate_cmds` | none | shell commands that must pass before a land |
 | `gate_on_candidate` | true | run gate commands in a checkout of the candidate (false runs them in the main checkout) |
 | `secret_scan` | true | run the credential check |
+| `extra_lock` | none | a lock file another program holds while it moves trunk; a relative path is inside the main checkout |
+| `session_email` | your address with `+{sid}` added | the author address of a session's commits; it must contain `{sid}` |
+| `session_name` | `<your name> (claude {sid})` | the author name of a session's commits |
+| `lander_email` | your address with `+lander` added | the committer address of a land |
+| `lander_name` | `onelane-lander` | the committer name of a land |
+| `env` | none | extra environment variables for `onelane start`, as an object |
+| `spare` | false | use and refill a spare worktree on every `onelane start` |
+| `events` | none | a file that gets one JSON line per event; a relative path is inside the main checkout |
+| `event_fields` | none | constant fields added to every event, as an object |
 
-These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_GATE_ON_CANDIDATE` (0 or 1), `ONELANE_PORTS` (0 or 1), `ONELANE_PORT_BASE`, `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S` and `ONELANE_BATCH`.
+Choose the identity settings before you have open sessions. `onelane wt find` looks up a session's commits by its address, so it can't find commits made under an older template.
+
+These environment variables override the file: `ONELANE_TRUNK`, `ONELANE_ROOT`, `ONELANE_GATE_CMD`, `ONELANE_GATE_ON_CANDIDATE` (0 or 1), `ONELANE_PORTS` (0 or 1), `ONELANE_PORT_BASE`, `ONELANE_MAX_TRIES`, `ONELANE_RETRY_BASE_S`, `ONELANE_BATCH` and `ONELANE_EVENTS` (a path, or 0 for off).
 
 A setup command receives `ONELANE_SESSION_WT`, `ONELANE_SESSION_ID`, `ONELANE_MAIN` and `ONELANE_PORT`.
+
+## Share trunk with another lander
+
+Another program may move the same trunk, for example while you replace an older merge script with onelane. If that program holds a lock file while it works, name the file in `extra_lock`. The lander then takes the lock before it reads trunk and releases it once the main checkout is refreshed, so the two never move trunk at the same time.
+
+While the other program holds the lock, a submission stays queued with the reason `waiting_for_lock`. That wait doesn't count toward the six tries.
+
+The lock is `flock` on Linux and macOS, and `LockFileEx` over the whole file on Windows. It works with a Python program that uses `fcntl.flock` or `msvcrt.locking` on the first byte. The other program must release the lock between lands, because onelane lands nothing while it is held.
+
+## Events
+
+Set `events` to a file path and onelane appends one JSON line for each submission, land, bounce, opened worktree and removed worktree. Use it to measure how long lands take and why they bounce. Add the file to `.gitignore` if it is inside the repository.
+
+```json
+{"ts":"2026-12-20T06:50:07.515+00:00","verb":"git.land","ok":true,"elapsed_s":3.2,"error_kind":null,
+ "session_id":"aaaa1111","subject":"<commit>","magnitude":2,
+ "extra":{"entry_id":"aaaa1111/4","queue_wait_s":2.4,"gate_s":0.5,"batch_size":1}}
+```
+
+| `verb` | `subject` | `extra` |
+|---|---|---|
+| `git.submit` | the submitted commit | `entry_id`, `ref` |
+| `git.land` | the new commit on trunk | `entry_id`, `queue_wait_s`, `gate_s`, `batch_size` |
+| `git.bounce` | the submitted commit | `entry_id`, `queue_wait_s`, `gate_s`, `batch_size` |
+| `git.worktree_open` | the branch | `reused`, and for a new worktree `sparse` and `links` |
+| `git.worktree_remove` | the branch | `unlinked`, `branch_deleted`, `forced` |
+
+For a land or a bounce, `elapsed_s` runs from the submission to the result, and `magnitude` is the number of files. A bounce has `"ok": false`, `"outcome": "expected"` and its reason in `error_kind`. Fields you list in `event_fields` are added to every line, and onelane's own fields win over them.
+
+If the file can't be written, the event is lost and the land goes on.
 
 ## Commands
 
@@ -322,6 +400,7 @@ onelane wt list                      every session worktree with its state
 onelane wt sync                      rebase this worktree onto trunk
 onelane wt remove --session <id>     remove a worktree whose work has landed
 onelane wt sweep                     remove worktrees of sessions that are gone
+onelane wt spare fill|take           make the spare worktree, or hand it out
 onelane wt find "<words>"            which session made a file, and where it is now
 
 onelane lander submit --session <id> [--wait]
@@ -385,6 +464,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `bounces/<session>.json` | the latest bounce and its history |
 | `worktrees/<session>.json` | what onelane knows about each worktree |
 | `ports.json` | which session holds which block of ports |
+| `spare.json`, `spare.lock` | the spare worktree, and the lock held while one is made |
 | `worktree.lock` | held while git adds or removes a worktree |
 | `timings.jsonl` | one line per finished submission |
 | `made.jsonl` | what each removed session committed and kept |
@@ -396,17 +476,16 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 A branch with a merge commit bounces unless trunk can fast-forward to it. Flatten it first, with the steps the bounce shows.
 
 Two sessions that edit the same lines find out only when the second one lands and bounces. onelane gives no warning while they work.
-`onelane start` passes `--resume` through to `claude`, and Claude Code lists transcripts by starting folder. A session started in one worktree therefore shows up only when you resume from that worktree.
 
 The credential check is small. Add your own scanner as a gate command if you need wider coverage.
 
 ## What is proven, and what is tested?
 
-The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean and its commit and branch are both on trunk, and that an unclear answer keeps it. The program runs the same functions that were proven.
+The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean and its commit and branch are both on trunk, and that an unclear answer keeps it. It also proves that the spare is reset only when nobody has used it and it holds no work, and that it is handed out only when it is clean and on trunk's commit. The program runs the same functions that were proven.
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 19 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 25 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 
