@@ -115,14 +115,30 @@ pub fn ignored_files(path: &str) -> Res<Vec<String>> {
     Ok(out)
 }
 
-/// Copy the worktree's keepable ignored files to `<kept root>/<sid>/`. Errors on a copy
-/// failure, so the caller can refuse to delete.
-pub fn keep_ignored(path: &str, sid: &str, wt_root: &str) -> Res<Value> {
-    let files = ignored_files(path)?;
+/// Where the kept files of a worktree go: the folder under `kept_root`, and the worktree root it belongs
+/// to. A worktree inside a session's goes under the session's name. A folder beside it would be inside
+/// the session's worktree, and be deleted with that.
+pub fn place(c: &Cfg, path: &str, sid: &str) -> (String, String) {
+    let root = canon(&c.root);
+    let rel = Path::new(&canon(path)).strip_prefix(&root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+    if rel.contains(['/', '\\']) { (rel, root) } else { (sid.to_string(), parent(path)) }
+}
+
+/// Copy the keepable ignored files of the worktree, and of the worktrees `inner` inside it, to
+/// `<kept root>/<name>/`. Errors on a copy failure, so the caller can refuse to delete.
+pub fn keep_ignored(path: &str, inner: &[&str], sid: &str, name: &str, wt_root: &str) -> Res<Value> {
+    let mut files = ignored_files(path)?;
+    for p in inner.iter().filter(|p| Path::new(p).is_dir()) {
+        // Counted, because git can spell the same parent folder another way.
+        let below: Vec<String> = Path::new(p).components().skip(Path::new(path).components().count())
+            .map(|x| x.as_os_str().to_string_lossy().into_owned()).collect();
+        let at = below.join("/");
+        files.extend(ignored_files(p)?.into_iter().map(|f| format!("{at}/{f}")));
+    }
     if files.is_empty() {
         return Ok(json!({"kept": 0, "dir": null, "bytes": 0, "files": [], "skipped_large": []}));
     }
-    let dest = pj(&kept_root(wt_root), sid);
+    let dest = pj(&kept_root(wt_root), name);
     let mut total: u64 = 0;
     let mut kept: Vec<Value> = Vec::new();
     let mut large: Vec<Value> = Vec::new();

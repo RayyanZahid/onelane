@@ -2066,12 +2066,18 @@ fn only_a_stale_lock_of_our_own_is_cleared() {
 /// A git that first runs `script` whenever onelane calls `git worktree remove`.
 #[cfg(unix)]
 fn git_that_first(e: &Env, script: &str) -> String {
+    git_that(e, &format!("case \"$*\" in *\"worktree remove\"*)\n{script};; esac"))
+}
+
+/// A git that runs `script` first. `$*` holds its arguments, and `$REAL` is the real git.
+#[cfg(unix)]
+fn git_that(e: &Env, script: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var("PATH").unwrap();
     let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
     let dir = e.dir.join("shim");
     std::fs::create_dir_all(&dir).unwrap();
-    let text = format!("#!/bin/sh\nREAL={}\ncase \"$*\" in *\"worktree remove\"*)\n{script};; esac\nexec $REAL \"$@\"\n", real.display());
+    let text = format!("#!/bin/sh\nREAL={}\n{script}\nexec $REAL \"$@\"\n", real.display());
     std::fs::write(dir.join("git"), text).unwrap();
     std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     format!("{}:{path}", dir.display())
@@ -2300,6 +2306,247 @@ fn a_rewrite_is_judged_by_branch() {
     git(&child, &["commit", "-q", "--amend", "-m", "without the file"]);
     let v = land("agent-a1", "worktree-agent-a1");
     assert_eq!(v["reason"], "rewritten", "{v}");
+}
+
+// ------------------------------------------------------------------ kept files, gates, false bounces, a stuck queue
+
+#[test]
+fn ignored_files_of_a_nested_worktree_are_kept() {
+    let name = "out/report.txt";
+    // The session's removal takes the subagent's worktree with it.
+    let e = setup("nestedkeep");
+    commit(&e.main, ".gitignore", ".venv\nout/\n.claude/\n", "ignore .claude");
+    let (sid, path) = session(&e, "fc000001");
+    let write = |at: &Path, text: &str| {
+        std::fs::create_dir_all(at.join("out")).unwrap();
+        std::fs::write(at.join(name), text).unwrap();
+    };
+    let child = claude_worktree(&path, "agent-a1");
+    write(&path, "the session's");
+    write(&child, "the subagent's");
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!child.exists());
+    assert_eq!(text(&e.kept.join(&sid), name), "the session's");
+    assert_eq!(text(&e.kept.join(&sid).join(".claude/worktrees/agent-a1"), name), "the subagent's");
+
+    // Claude Code removes the subagent's worktree first. What was kept must not go with the session's.
+    let (sid, path) = session(&e, "fc000002");
+    let child = claude_worktree(&path, "agent-a1");
+    write(&child, "the subagent's");
+    let input = serde_json::json!({"cwd": e.main.to_string_lossy(), "worktree_path": child.to_string_lossy()}).to_string();
+    let (code, out) = run(&e, &e.main, &["hook", "worktree-remove"], &[("ONELANE_KEPT", "")], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    assert!(!child.exists());
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    let kept = e.dir.join("_kept").join("wt").join(&sid).join(".claude/worktrees/agent-a1");
+    assert_eq!(text(&kept, name), "the subagent's");
+}
+
+/// Queue the session's branch without landing it.
+fn queue(e: &Env, sid: &str, more: &[&str]) {
+    onelane(e, &["lander", "stop"]);
+    let branch = format!("s/{sid}");
+    let mut args = vec!["lander", "submit", "--session", sid, "--ref", &branch];
+    args.extend_from_slice(more);
+    let (_, v) = onelane(e, &args);
+    assert_eq!(v["state"], "queued", "{v}");
+    onelane(e, &["lander", "resume"]);
+}
+
+#[test]
+fn a_gate_given_with_a_submission_runs_in_any_lander() {
+    let e = setup("givengate");
+    let (s1, p1) = session(&e, "fc000003");
+    let (s2, p2) = session(&e, "fc000004");
+    commit(&p1, "b.txt", "b\n", "b");
+    commit(&p2, "c.txt", "c\n", "c");
+    queue(&e, &s1, &["--gate-cmd", "exit 3"]);
+    queue(&e, &s2, &[]);
+    // In one batch, where the gate of one must not be forgotten and must not stop the other.
+    onelane_ok(&e, &["lander", "run", "--once", "--batch", "2"]);
+    let (_, a) = onelane(&e, &["lander", "status", "--session", &s1]);
+    assert_eq!(a[0]["reason"], "gate_failed", "{a}");
+    assert!(a[0]["detail"].as_str().unwrap().contains("exit 3"), "{a}");
+    let (_, b) = onelane(&e, &["lander", "status", "--session", &s2]);
+    assert_eq!(b[0]["state"], "landed", "{b}");
+    assert!(!e.main.join("b.txt").exists() && e.main.join("c.txt").is_file());
+    // A gate that passes lets it land.
+    queue(&e, &s1, &["--gate-cmd", "exit 0"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert!(e.main.join("b.txt").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_land_that_git_reports_as_failed_is_not_bounced() {
+    let e = setup("lasttry");
+    let (sid, path) = session(&e, "fc000005");
+    commit(&path, "b.txt", "b\n", "b");
+    let env = git_that(&e, "case \"$*\" in *\"merge --ff-only\"*) $REAL \"$@\"; exit 1;; esac");
+    let branch = format!("s/{sid}");
+    let (code, out) = run(&e, &e.main, &["lander", "submit", "--session", &sid, "--ref", &branch, "--wait", "--max-tries", "1"], &[("PATH", &env)], None);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"state\":\"landed\"") && e.main.join("b.txt").is_file(), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn one_failed_git_command_does_not_say_the_commit_is_gone() {
+    let e = setup("hiccup");
+    let (sid, path) = session(&e, "fc000006");
+    commit(&path, "b.txt", "b\n", "b");
+    let (head, once) = (git(&path, &["rev-parse", "HEAD"]), e.dir.join("once"));
+    let fail = format!("[ -f {0} ] || {{ touch {0}; exit 128; }}", once.display());
+    let env = git_that(&e, &format!("case \"$*\" in *\"cat-file -e {head}\"*|*\"--verify -q {head}^\"*) {fail};; esac"));
+    let branch = format!("s/{sid}");
+    let (code, out) = run(&e, &e.main, &["lander", "submit", "--session", &sid, "--ref", &branch, "--wait", "--retry-base", "0.2"], &[("PATH", &env)], None);
+    assert!(once.exists(), "git failed once");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"state\":\"landed\""), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_landed_entry_that_could_not_be_saved_keeps_its_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = setup("unsaved");
+    let (sid, path) = session(&e, "fc000007");
+    commit(&path, "b.txt", "b\n", "b");
+    commit(&e.main, "other.txt", "x\n", "trunk moves, so the land is a replay");
+    queue(&e, &sid, &[]);
+    let dir = e.main.join(format!(".git/onelane/entries/{sid}"));
+    let allow = |mode: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    run(&e, &e.main, &["lander", "run", "--once"], &[], None);
+    allow(0o755);
+    assert!(e.main.join("b.txt").is_file(), "it landed");
+    let status = || onelane(&e, &["lander", "status", "--session", &sid]).1[0].clone();
+    assert_eq!(status()["state"], "queued", "and that could not be written down");
+    git(&e.main, &["rev-parse", "--verify", status()["ref"].as_str().unwrap()]);
+    // Even with the commit gone, the landed record says what happened.
+    git(&e.main, &["update-ref", "-d", &format!("refs/heads/{}", status()["ref"].as_str().unwrap())]);
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    git(&e.main, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&e.main, &["gc", "-q", "--prune=now"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert_eq!(status()["state"], "landed", "{}", status());
+}
+
+#[test]
+fn an_entry_does_not_end_as_bounced_before_its_session_can_be_told() {
+    let e = setup("untold");
+    let (sid, path) = session(&e, "fc000008");
+    commit(&path, "a.txt", "SESSION\ntwo\nthree\n", "mine");
+    commit(&e.main, "a.txt", "PERSON\ntwo\nthree\n", "theirs");
+    let in_the_way = e.main.join(".git/onelane/bounces");
+    std::fs::write(&in_the_way, "not a folder").unwrap();
+    let branch = format!("s/{sid}");
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "0.1"]);
+    assert_eq!((&v["state"], &v["reason"]), (&Value::from("queued"), &Value::from("conflict")), "{v}");
+    std::fs::remove_file(&in_the_way).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(v[0]["state"], "bounced", "{v}");
+    let (ps, ms) = hook_env(&e, &path);
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+    let (_, out) = run(&e, &path, &["hook", "prompt"], &env, Some(&serde_json::json!({"cwd": ps}).to_string()));
+    assert!(out.contains("LANDING BOUNCE"), "{out}");
+}
+
+fn sleeper(seconds: u32) -> std::process::Child {
+    Command::new(python()).args(["-c", &format!("import time; time.sleep({seconds})")]).spawn().unwrap()
+}
+
+#[test]
+fn a_dead_daemons_number_does_not_stop_the_queue() {
+    let e = setup("reusedpid");
+    let mut other = sleeper(60);
+    let daemon = serde_json::json!({"pid": other.id(), "started": 0});
+    std::fs::write(e.main.join(".git/onelane/daemon.json"), daemon.to_string()).unwrap();
+    let (sid, path) = session(&e, "fc000009");
+    commit(&path, "b.txt", "b\n", "b");
+    let (_, v) = submit(&e, &sid, &[]);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(v["state"], "landed", "{v}");
+}
+
+#[test]
+fn a_process_left_by_a_gate_does_not_hold_the_queue() {
+    let e = setup("gateleft");
+    let gate = if cfg!(windows) { "start /b ping -n 60 127.0.0.1 & exit 0" } else { "sleep 60 & exit 0" };
+    let t0 = Instant::now();
+    for (i, id) in ["fc00000a", "fc00000b"].into_iter().enumerate() {
+        let (sid, path) = session(&e, id);
+        commit(&path, &format!("f{i}.txt"), "x\n", "work");
+        let (_, v) = submit(&e, &sid, &["--gate-cmd", gate]);
+        assert_eq!(v["state"], "landed", "{v}");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(45), "two lands took {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_lander_waits_for_the_merge_a_dead_one_left_running() {
+    let e = setup("mergeleft");
+    let (sid, path) = session(&e, "fc00000c");
+    commit(&path, "b.txt", "b\n", "b");
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let mark = e.main.join(".git/onelane/merge.json");
+    let mut merge = sleeper(4);
+    let t0 = Instant::now();
+    std::fs::write(&mark, serde_json::json!({"pid": merge.id(), "started": seconds}).to_string()).unwrap();
+    let waiter = std::thread::spawn(move || merge.wait()); // a process that nobody waits for still counts as alive
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert!(t0.elapsed() > Duration::from_millis(3500), "it did not wait: {:?}", t0.elapsed());
+    waiter.join().unwrap().unwrap();
+    assert!(!mark.exists(), "the mark goes with the merge");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_lander_leaves_word_of_its_merge() {
+    let e = setup("mergekill");
+    let (sid, path) = session(&e, "fc00000d");
+    commit(&path, "b.txt", "b\n", "b");
+    let (first, log) = (e.dir.join("first"), e.dir.join("log"));
+    let env = git_that(&e, &format!(
+        "case \"$*\" in *\"merge --ff-only\"*)\n if [ ! -f {0} ]; then touch {0}; sleep 3; $REAL \"$@\"; echo first >> {1}; exit 0; fi\n echo second >> {1};; esac",
+        first.display(), log.display()
+    ));
+    let mut one = Command::new(env!("CARGO_BIN_EXE_onelane"))
+        .args(["lander", "submit", "--session", &sid, "--ref", &format!("s/{sid}")])
+        .current_dir(&e.main).env("ONELANE_ROOT", &e.root).env("PATH", &env)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_for("the merge", || first.exists());
+    one.kill().unwrap();
+    one.wait().unwrap();
+    run(&e, &e.main, &["lander", "run", "--once"], &[("PATH", &env)], None);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(v[0]["state"], "landed", "{v}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "first", "the second lander started no merge of its own");
+    assert_eq!(git(&e.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn empty_entry_files_do_not_slow_the_queue() {
+    let e = setup("emptyentry");
+    let dir = e.main.join(".git/onelane/entries/gone0001");
+    std::fs::create_dir_all(&dir).unwrap();
+    let time = || {
+        let t0 = Instant::now();
+        onelane_ok(&e, &["lander", "run", "--once"]);
+        t0.elapsed()
+    };
+    let before = time();
+    for n in 1..=8 {
+        let f = std::fs::File::create(dir.join(format!("{n}.json"))).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+    let after = time();
+    assert!(after < before + Duration::from_secs(4), "reading the queue took {after:?}, and {before:?} before");
 }
 
 #[test]

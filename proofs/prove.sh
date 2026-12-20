@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 VERUS_VERSION=0.2026.11.29.f823b28
 VERUS_SHA256=1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
 export RUSTUP_TOOLCHAIN=1.100.0
-MIN_VERIFIED=30   # a run that proves less has lost something
-BREAKS=54
+MIN_VERIFIED=38   # a run that proves less has lost something
+BREAKS=60
 TOOLS=${ONELANE_PROOF_TOOLS:-$HOME/.cache/onelane-proofs}
 V="$TOOLS/$VERUS_VERSION/verus-x86-linux"
 if [ ! -x "$V/verus" ]; then

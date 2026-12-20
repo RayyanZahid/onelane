@@ -309,6 +309,10 @@ The sequence check is for numbered files such as database migrations. Two sessio
 
 A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, gives it the same links and copies a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
 
+A gate given with one submission, by `--gate-cmd` or `ONELANE_GATE_CMD`, is stored with it and runs whichever process lands it.
+
+A gate command is done when it exits. A process it leaves running in the background doesn't hold up the queue. On Windows such a process can keep the folder in use, and then the next land uses `<root>.gate2`.
+
 Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_CHANGED_FILES_PATH`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
 
 `ONELANE_CHANGED_FILES` holds one path per line. An environment variable has a size limit, so above 30,000 characters it holds a sentence that points to the file instead. The file at `ONELANE_CHANGED_FILES_PATH` always holds the full list.
@@ -433,7 +437,7 @@ A commit counts as landed only when trunk holds it, or when the lander recorded 
 
 It unlinks every junction and symlink before it deletes anything. On Windows, `git worktree remove` follows a junction and empties the folder it points at. That would wipe your shared `.venv` or `node_modules`.
 
-It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
+It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal, including the ones in a subagent's worktree inside the session's. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
 
 The lander never pushes. You push trunk yourself when you choose to.
 
@@ -487,6 +491,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `made.jsonl` | what each removed session committed and kept |
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
+| `merge.json` | there while the lander moves trunk, so the next lander waits for that merge if this one dies |
 
 ## Limits in version 0.6
 
@@ -504,7 +509,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 54 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 60 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 
