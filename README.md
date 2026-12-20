@@ -10,6 +10,48 @@ Several Claude Code sessions in one checkout share one index, one branch and one
 
 onelane removes the sharing. Each session works in its own worktree on its own branch, with its own author address. When a session ends a turn with a clean tree, a hook submits its commits to the lander. The lander replays them onto trunk, runs the gates and fast-forwards your main checkout.
 
+## What's new in each version
+
+### 0.7.0
+
+- Two sessions that start at the same moment never get the same ready-made worktree.
+- The cleanup removes folders that an interrupted deletion left behind, after comparing every file with its commit.
+- Files that git ignores are kept when a subagent's worktree is removed.
+- Checks given with a submission always run, whichever process lands it.
+- A dead process or an empty queue entry no longer stops the queue.
+- Your checks get the full list of changed files, however long it is.
+- On Windows, `onelane start` no longer holds up the program that called it.
+
+### 0.6
+
+- Resume a session from any folder.
+- Keep one worktree ready, so the next session starts faster.
+- Write an event for each submit, land, bounce, open and remove.
+- Share trunk with another landing tool through a common lock.
+- Subagents' work lands from the worktrees Claude Code makes.
+- A worktree that is locked or in use is never deleted without `--force`.
+- A broken settings file stops landing, so your checks can't be skipped.
+- Amending a commit that already landed is reported, with the fix.
+
+### 0.5
+
+- A worktree is deleted only when its work is proven to be on trunk.
+- A commit counts as landed only when trunk holds it.
+
+### 0.4
+
+- Each session gets its own `.env` copy, ports and setup step.
+- Checks run on a separate copy of the code before it lands.
+- Two sessions can't add a migration with the same number.
+- A subagent's commits land when it finishes.
+
+### 0.2 and 0.3
+
+- A single Rust program with no runtime to install.
+- One worktree per session, and one queue that moves trunk.
+- Signed releases with checksums.
+- A setup checklist your coding agent can follow.
+
 ## Why we built it
 
 Parallel agents need what parallel engineers have always had: a checkout each, and a queue that merges their work one change at a time. Git assumes one writer per working tree. Two Claude Code sessions in one folder break that assumption at once. Instructions in a prompt can't repair it, because the failure happens inside git's shared index, where no session can see what another one staged. The fix has to be structural. onelane gives every session its own worktree and identity, and lets exactly one process move trunk.
