@@ -439,4 +439,16 @@ pub fn may_record_landed(on_trunk: Answer) -> (r: bool)
     }
 }
 
+/// May a new submission take this `wip/` name? `taken`: the name holds another commit, and it can be
+/// the only name that commit has.
+pub fn may_take_ref(taken: Answer) -> (r: bool)
+    ensures
+        r <==> taken is No,
+{
+    match taken {
+        Answer::No => true,
+        _ => false,
+    }
+}
+
 } // verus!

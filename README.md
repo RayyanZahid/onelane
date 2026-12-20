@@ -502,7 +502,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 43 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 44 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 

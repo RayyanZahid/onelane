@@ -171,9 +171,25 @@ impl<'a> Lander<'a> {
         loop {
             // The hooks number their wip refs too. One that holds another commit is left alone,
             // because it can be the only name that commit has.
-            if !named && self.rev(&format!("refs/heads/wip/{sid}/{n}")).map_or(false, |h| h != head) {
-                n += 1;
-                continue;
+            if !named {
+                let name = format!("refs/heads/wip/{sid}/{n}");
+                let o = self.g(&["show-ref", "--verify", "--hash", &name]);
+                let taken = match (o.ok(), o.text() == head) {
+                    (true, true) => Answer::No,
+                    (true, false) => Answer::Yes,
+                    // git fails the same way for a missing name and for a broken one. Only a missing one is free.
+                    _ => match self.g(&["for-each-ref", "--format=%(refname)", &name]) {
+                        l if l.ok() && l.text().is_empty() && l.err().is_empty() => Answer::No,
+                        _ => Answer::Unknown,
+                    },
+                };
+                if taken == Answer::Unknown {
+                    return Err(format!("git could not say what {name} holds"));
+                }
+                if !crate::rules::may_take_ref(taken) {
+                    n += 1;
+                    continue;
+                }
             }
             match std::fs::OpenOptions::new().write(true).create_new(true).open(self.entry_path(sid, n)) {
                 Ok(_) => break,
