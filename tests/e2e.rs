@@ -2301,3 +2301,38 @@ fn a_rewrite_is_judged_by_branch() {
     let v = land("agent-a1", "worktree-agent-a1");
     assert_eq!(v["reason"], "rewritten", "{v}");
 }
+
+// ------------------------------------------------------------------ kept files, gates, false bounces, a stuck queue
+
+#[test]
+fn ignored_files_of_a_nested_worktree_are_kept() {
+    let name = "out/report.txt";
+    // The session's removal takes the subagent's worktree with it.
+    let e = setup("nestedkeep");
+    commit(&e.main, ".gitignore", ".venv\nout/\n.claude/\n", "ignore .claude");
+    let (sid, path) = session(&e, "fc000001");
+    let write = |at: &Path, text: &str| {
+        std::fs::create_dir_all(at.join("out")).unwrap();
+        std::fs::write(at.join(name), text).unwrap();
+    };
+    let child = claude_worktree(&path, "agent-a1");
+    write(&path, "the session's");
+    write(&child, "the subagent's");
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!child.exists());
+    assert_eq!(text(&e.kept.join(&sid), name), "the session's");
+    assert_eq!(text(&e.kept.join(&sid).join(".claude/worktrees/agent-a1"), name), "the subagent's");
+
+    // Claude Code removes the subagent's worktree first. What was kept must not go with the session's.
+    let (sid, path) = session(&e, "fc000002");
+    let child = claude_worktree(&path, "agent-a1");
+    write(&child, "the subagent's");
+    let input = serde_json::json!({"cwd": e.main.to_string_lossy(), "worktree_path": child.to_string_lossy()}).to_string();
+    let (code, out) = run(&e, &e.main, &["hook", "worktree-remove"], &[("ONELANE_KEPT", "")], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    assert!(!child.exists());
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    let kept = e.dir.join("_kept").join("wt").join(&sid).join(".claude/worktrees/agent-a1");
+    assert_eq!(text(&kept, name), "the subagent's");
+}

@@ -428,7 +428,7 @@ A commit counts as landed only when trunk holds it, or when the lander recorded 
 
 It unlinks every junction and symlink before it deletes anything. On Windows, `git worktree remove` follows a junction and empties the folder it points at. That would wipe your shared `.venv` or `node_modules`.
 
-It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
+It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal, including the ones in a subagent's worktree inside the session's. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
 
 The lander never pushes. You push trunk yourself when you choose to.
 
