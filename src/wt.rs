@@ -418,31 +418,34 @@ pub fn link_shared(c: &Cfg, path: &str, sparse: bool) -> Res<Vec<String>> {
 
 // ------------------------------------------------------------------ status
 
-/// Is everything `commit` holds on trunk? An ancestor of trunk is (a fast-forward land), and so is
-/// a commit whose every patch is there, which is what a replayed land leaves. rules::landed decides.
-pub fn landed_commit(c: &Cfg, commit: &str) -> Answer {
-    let t = c.trunk_ref();
-    let ancestor = match git_in(&c.main, &["merge-base", "--is-ancestor", commit, &t]).code {
+/// Where the lander writes which trunk commits carry `commit`, one per line.
+pub fn landed_record(c: &Cfg, commit: &str) -> String {
+    pj(&pj(&c.state_dir(), "landed"), commit)
+}
+
+fn on_trunk(c: &Cfg, commit: &str) -> Answer {
+    match git_in(&c.main, &["merge-base", "--is-ancestor", commit, &c.trunk_ref()]).code {
         0 => Answer::Yes,
         1 => Answer::No,
         _ => Answer::Unknown,
-    };
-    if ancestor != Answer::No {
-        return rules::landed(ancestor, Answer::Unknown, Answer::Unknown);
     }
-    let m = git_in(&c.main, &["rev-list", "--merges", "--max-count=1", &format!("{t}..{commit}")]);
-    let has_merge = match (m.ok(), m.text().is_empty()) {
-        (false, _) => Answer::Unknown,
-        (true, true) => Answer::No,
-        (true, false) => Answer::Yes,
+}
+
+/// Is everything `commit` holds on trunk? Either trunk holds the commit itself, or the lander
+/// replayed it and trunk holds the commit the lander wrote down. rules::landed decides.
+pub fn landed_commit(c: &Cfg, commit: &str) -> Answer {
+    let id = git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("{commit}^{{commit}}")]);
+    if !id.ok() {
+        return Answer::Unknown;
+    }
+    let id = id.text();
+    let ancestor = on_trunk(c, &id);
+    let recorded = match std::fs::read_to_string(landed_record(c, &id)) {
+        // The lander writes the line before it moves trunk, so a line alone proves nothing.
+        Ok(t) if t.lines().any(|l| !l.trim().is_empty() && on_trunk(c, l.trim()) == Answer::Yes) => Answer::Yes,
+        _ => Answer::No,
     };
-    let p = git_in(&c.main, &["cherry", &t, commit]);
-    let all_replayed = match (p.ok(), p.raw().lines().any(|l| l.starts_with('+'))) {
-        (false, _) => Answer::Unknown,
-        (true, true) => Answer::No,
-        (true, false) => Answer::Yes,
-    };
-    rules::landed(ancestor, has_merge, all_replayed)
+    rules::landed(ancestor, recorded)
 }
 
 fn branch_exists(c: &Cfg, branch: &str) -> bool {
@@ -769,7 +772,16 @@ pub fn sync(c: &Cfg, path: &str) -> Value {
                       "detail": "this branch holds a merge commit, and a rebase would drop its content",
                       "hint": crate::lander::FLATTEN.replace("{trunk}", &c.trunk)});
     }
-    let r = git_in(path, &["rebase", "-q", "FETCH_HEAD"]);
+    // A plain rebase skips a commit whose patch looks the same as one on trunk, and that comparison
+    // ignores whitespace. So skip only what the lander recorded as landed, and replay the rest.
+    let mine = git_in(path, &["rev-list", "FETCH_HEAD..HEAD"]);
+    let done = mine.raw().lines().map(|x| x.to_string()).find(|x| landed_commit(c, x) == Answer::Yes);
+    let mut args = vec!["rebase", "-q", "--reapply-cherry-picks"];
+    match &done {
+        Some(d) => args.extend(["--onto", "FETCH_HEAD", d.as_str()]),
+        None => args.push("FETCH_HEAD"),
+    }
+    let r = git_in(path, &args);
     if !r.ok() {
         return json!({"ok": false, "step": "rebase", "detail": r.both().trim(),
                       "hint": "resolve, then `git rebase --continue` (or `git rebase --abort`)"});

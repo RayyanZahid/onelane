@@ -2,9 +2,8 @@
 import pathlib, sys
 
 BREAKS = {
-    "merge-ignored": ("Answer::Yes => Answer::No,\n            Answer::Unknown => Answer::Unknown,\n            Answer::No => all_replayed,",
-                      "Answer::Yes => all_replayed,\n            Answer::Unknown => Answer::Unknown,\n            Answer::No => all_replayed,"),
-    "unknown-ancestor-is-yes": ("Answer::Unknown => Answer::Unknown,\n        Answer::No => match has_merge", "Answer::Unknown => Answer::Yes,\n        Answer::No => match has_merge"),
+    "unrecorded-is-landed": ("Answer::No => recorded,", "Answer::No => Answer::Yes,"),
+    "unknown-ancestor-is-yes": ("Answer::Unknown => Answer::Unknown,\n        Answer::No => recorded", "Answer::Unknown => Answer::Yes,\n        Answer::No => recorded"),
     "dirty-removed": ("Answer::No => return Some(Keep::Dirty),", "Answer::No => {},"),
     "unreadable-status-removed": ("Answer::Unknown => return Some(Keep::StatusUnreadable),", "Answer::Unknown => {},"),
     "branch-unlanded-removed": ("Some(Answer::No) => return Some(Keep::BranchUnlanded),", "Some(Answer::No) => {},"),

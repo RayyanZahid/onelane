@@ -21,21 +21,17 @@ pub enum Answer {
 
 /// Is everything a commit holds on trunk?
 ///
-/// `has_merge`: the commits trunk lacks include a merge. `git cherry` skips merges without a word,
-/// so work that only a merge holds would read as landed. `all_replayed`: `git cherry` found every
-/// other commit on trunk by its patch.
-pub fn landed(ancestor: Answer, has_merge: Answer, all_replayed: Answer) -> (r: Answer)
+/// `recorded`: the lander wrote down a trunk commit that carries this one, and trunk holds that
+/// commit now. Nothing else counts. `git cherry` was used before and is no proof: it ignores
+/// whitespace, so a commit that only changes indentation read as landed, and it skips merges.
+pub fn landed(ancestor: Answer, recorded: Answer) -> (r: Answer)
     ensures
-        r is Yes <==> (ancestor is Yes || (ancestor is No && has_merge is No && all_replayed is Yes)),
+        r is Yes <==> (ancestor is Yes || (ancestor is No && recorded is Yes)),
 {
     match ancestor {
         Answer::Yes => Answer::Yes,
         Answer::Unknown => Answer::Unknown,
-        Answer::No => match has_merge {
-            Answer::Yes => Answer::No,
-            Answer::Unknown => Answer::Unknown,
-            Answer::No => all_replayed,
-        },
+        Answer::No => recorded,
     }
 }
 
