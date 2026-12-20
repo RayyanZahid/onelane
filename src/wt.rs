@@ -475,13 +475,27 @@ pub fn landed_commit(c: &Cfg, commit: &str) -> Answer {
         return Answer::Unknown;
     }
     let id = id.text();
-    let ancestor = on_trunk(c, &id);
-    let recorded = match std::fs::read_to_string(landed_record(c, &id)) {
-        // The lander writes the line before it moves trunk, so a line alone proves nothing.
-        Ok(t) if t.lines().any(|l| !l.trim().is_empty() && on_trunk(c, l.trim()) == Answer::Yes) => Answer::Yes,
-        _ => Answer::No,
+    rules::landed(on_trunk(c, &id), recorded(c, &id))
+}
+
+/// Does trunk hold a commit that the lander wrote down for `id`, a full commit id?
+pub fn recorded(c: &Cfg, id: &str) -> Answer {
+    let text = match std::fs::read_to_string(landed_record(c, id)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::No,
+        Err(_) => return Answer::Unknown,
     };
-    rules::landed(ancestor, recorded)
+    let mut answer = Answer::No;
+    // The lander writes a line before it moves trunk, so a line alone proves nothing.
+    for l in text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        match on_trunk(c, l) {
+            Answer::Yes => return Answer::Yes,
+            // git drops a candidate that never landed, and then exits 1 here. Trunk can't hold it.
+            Answer::Unknown if git_in(&c.main, &["cat-file", "-e", l]).code != 1 => answer = Answer::Unknown,
+            _ => {}
+        }
+    }
+    answer
 }
 
 fn branch_exists(c: &Cfg, branch: &str) -> bool {

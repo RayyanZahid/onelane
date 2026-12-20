@@ -236,6 +236,69 @@ pub fn stop(clean: Answer, blocked_already: bool, head: Answer, handled: bool) -
     }
 }
 
+/// Where the replay of a session's commits starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum From {
+    /// After this commit, counted from the newest.
+    After(usize),
+    /// At the point where the session branched from trunk: none of its commits has landed.
+    Branch,
+    /// It is not clear whether a commit has landed. Replaying one that has would undo what was done
+    /// to it on trunk since, such as a revert.
+    Unclear,
+}
+
+/// `landed`: for each commit trunk lacks, newest first, whether it is proven landed under another id.
+pub fn replay_from(landed: &Vec<Answer>) -> (r: From)
+    ensures
+        r matches From::After(i) ==> i < landed.len() && landed[i as int] is Yes
+            && forall|j: int| 0 <= j < i ==> landed[j] is No,
+        r is Branch <==> forall|j: int| 0 <= j < landed.len() ==> landed[j] is No,
+{
+    let mut i: usize = 0;
+    while i < landed.len()
+        invariant
+            i <= landed.len(),
+            forall|j: int| 0 <= j < i ==> landed[j] is No,
+        decreases landed.len() - i,
+    {
+        match landed[i] {
+            Answer::Yes => return From::After(i),
+            Answer::Unknown => return From::Unclear,
+            Answer::No => {},
+        }
+        i += 1;
+    }
+    From::Branch
+}
+
+/// What the lander does with an entry, once it knows what the entry would add to trunk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Turn {
+    Go,
+    /// A newer submission of the same session has landed. Landing this one now would bring back what
+    /// the session has changed or taken out since.
+    Overtaken,
+    Unclear,
+}
+
+/// `newer_landed`: whether a newer submission of the same session has landed. `adds`: the entry would
+/// change trunk, or conflicts with it.
+pub fn turn(newer_landed: Answer, adds: bool) -> (r: Turn)
+    ensures
+        r is Go <==> (!adds || newer_landed is No),
+        r is Overtaken <==> (adds && newer_landed is Yes),
+{
+    if !adds {
+        return Turn::Go;
+    }
+    match newer_landed {
+        Answer::No => Turn::Go,
+        Answer::Yes => Turn::Overtaken,
+        Answer::Unknown => Turn::Unclear,
+    }
+}
+
 /// The settings file, which names the gates a land must pass.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Settings {

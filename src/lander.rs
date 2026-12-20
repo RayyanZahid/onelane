@@ -14,7 +14,7 @@
 
 use crate::config::Cfg;
 use crate::events::{emit, Event};
-use crate::rules::Answer;
+use crate::rules::{self, Answer, From, Turn};
 use crate::secrets;
 use crate::util::*;
 use serde_json::{json, Value};
@@ -655,6 +655,35 @@ impl<'a> Lander<'a> {
     }
 
     // --- land ------------------------------------------------------------------------------
+    /// The newest commit of `head` that trunk holds under another id, or None when there is none.
+    fn newest_landed(&self, tip: &str, head: &str) -> Res<Option<String>> {
+        let listed = self.go(&["rev-list", "--topo-order", &format!("{tip}..{head}")])?;
+        let mine: Vec<&str> = listed.lines().collect();
+        let answers: Vec<Answer> = mine.iter().map(|x| crate::wt::recorded(self.c, x)).collect();
+        match rules::replay_from(&answers) {
+            From::After(i) => Ok(Some(mine[i].to_string())),
+            From::Branch => Ok(None),
+            From::Unclear => Err("git could not say which of the session's commits have landed".to_string()),
+        }
+    }
+
+    /// Has a newer submission of the same session landed, written down as landed or not?
+    fn newer_landed(&self, e: &Value) -> Answer {
+        let mut answer = Answer::No;
+        for x in self.entries(Some(&s(e, "session"))).iter().filter(|x| u(x, "n") > u(e, "n")) {
+            if s(x, "state") == "landed" {
+                return Answer::Yes;
+            }
+            match crate::wt::landed_commit(self.c, &s(x, "head")) {
+                Answer::Yes => return Answer::Yes,
+                // Its commit is gone, so it never landed.
+                Answer::Unknown if self.g(&["cat-file", "-e", &s(x, "head")]).code != 1 => answer = Answer::Unknown,
+                _ => {}
+            }
+        }
+        answer
+    }
+
     /// Replay a FIFO group onto one candidate, gate once, advance main once.
     ///
     /// An entry that conflicts with trunk plus the entries ahead of it bounces alone. If the
@@ -678,15 +707,27 @@ impl<'a> Lander<'a> {
                     members.push((e.clone(), tip.clone(), Vec::new()));
                     continue;
                 }
+                // Only what comes after the newest landed commit is replayed. Trunk may have changed or
+                // reverted the landed ones since, and replaying them would undo that.
+                let done = self.newest_landed(&tip, &head)?;
+                if done.as_deref() == Some(head.as_str()) {
+                    // A lander died after moving trunk and before writing down that this entry landed.
+                    results.push(self.landed(e, &old, Vec::new(), t_start, 0.0, 1, Some("already on trunk")));
+                    continue;
+                }
                 let mb = self.go(&["merge-base", &tip, &head])?;
-                let (new, conflicts) = if mb == tip { (Some(head.clone()), Vec::new()) } else { self.replay(&tip, &mb, &head)? };
-                match new {
-                    // A lander that died after moving trunk and before writing it down leaves the entry
-                    // queued. Trunk may have changed the same lines since, so the replay conflicts
-                    // although the work is there.
-                    None if crate::wt::landed_commit(self.c, &head) == Answer::Yes => {
-                        results.push(self.landed(e, &old, Vec::new(), t_start, 0.0, 1, Some("already on trunk")));
+                let from = done.unwrap_or_else(|| mb.clone());
+                let (new, conflicts) = if from == tip { (Some(head.clone()), Vec::new()) } else { self.replay(&tip, &from, &head)? };
+                match rules::turn(self.newer_landed(e), new.as_deref() != Some(tip.as_str())) {
+                    Turn::Go => {}
+                    Turn::Overtaken => {
+                        let why = "a newer submission of this session has landed, so this older one is not landed after it";
+                        results.push(self.bounce(e, "overtaken", Vec::new(), why, t_start, 0.0));
+                        continue;
                     }
+                    Turn::Unclear => return Err("git could not say whether a newer submission of this session has landed".to_string()),
+                }
+                match new {
                     None if conflicts.first().map_or(false, |x| x.starts_with(NOT_LINEAR)) => {
                         let detail = conflicts[0].trim_matches(|ch| ch == '(' || ch == ')').to_string();
                         results.push(self.bounce(e, "merge_commit", Vec::new(), &detail, t_start, 0.0))
@@ -854,6 +895,9 @@ impl<'a> Lander<'a> {
         let resubmit = format!("onelane lander submit --session {sid}");
         if reason == "merge_commit" {
             return format!("in the session worktree: {} && {resubmit}", FLATTEN.replace("{trunk}", &self.c.trunk));
+        }
+        if reason == "overtaken" {
+            return format!("the commits are kept on the branch in `ref`. If one of them is still wanted: git cherry-pick <commit>, then {resubmit}");
         }
         if ["conflict", "main_dirty_overlap", "ref_gone", "internal"].contains(&reason) {
             return format!(
