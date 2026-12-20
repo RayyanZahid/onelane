@@ -481,6 +481,15 @@ fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
     }
 }
 
+/// Registered worktrees whose folder is inside `path`, deepest first: (path, commit, branch).
+fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    let under = format!("{}{sep}", ckey(path));
+    let mut v: Vec<_> = reg.iter().filter(|(k, _)| k.starts_with(&under)).map(|(_, r)| (r.path.clone(), r.head.clone(), r.branch.clone())).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.0.len()));
+    v
+}
+
 // ------------------------------------------------------------------ remove
 
 pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, force_branch: bool) -> Res<Value> {
@@ -511,6 +520,35 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
             return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
         }
+    }
+
+    // Claude Code can put a subagent's worktree inside this one, at .claude/worktrees/<name>. Deleting
+    // the folder deletes it too, so each one must pass the same test, and goes first.
+    let inner = nested(&reg, &path);
+    for (ipath, ihead, ibranch) in &inner {
+        let f = facts(c, ipath, ihead.as_deref(), ibranch.as_deref().unwrap_or(""));
+        if let Some(k) = rules::keep_reason(f).filter(|_| !force) {
+            let why = keep_text(c, k, ibranch.as_deref().unwrap_or("its branch"), ihead.as_deref());
+            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("nested worktree {ipath}: {why}")}));
+        }
+    }
+    let mut nested_removed: Vec<String> = Vec::new();
+    for (ipath, ihead, ibranch) in &inner {
+        if let Some(h) = ihead {
+            if rules::needs_rescue(true, landed_commit(c, h)) {
+                git_must(&c.main, &["update-ref", &format!("refs/rescue/{sid}-{}", head_chars(h, 8)), h])?;
+            }
+        }
+        for link in find_dir_links(ipath) {
+            unlink_dir_link(&link)?;
+        }
+        git_must(&c.main, &["worktree", "remove", "--force", ipath])?;
+        if let Some(b) = ibranch {
+            if rules::may_delete_branch(landed_commit(c, &format!("refs/heads/{b}")), false) {
+                let _ = git_in(&c.main, &["branch", "-D", b]);
+            }
+        }
+        nested_removed.push(ipath.clone());
     }
 
     // Keep what the session made before anything is deleted.
@@ -591,6 +629,9 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     }
     if recorded {
         res["recorded"] = json!(true);
+    }
+    if !nested_removed.is_empty() {
+        res["nested_removed"] = json!(nested_removed);
     }
     if let Some(r) = rescued {
         res["rescued"] = json!(r);

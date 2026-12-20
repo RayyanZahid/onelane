@@ -1066,3 +1066,26 @@ fn random_sessions_never_lose_work() {
         assert!(removed > 0 && landed > 0 && refused > 0, "the run must reach removals, lands and refusals");
     }
 }
+
+#[test]
+fn a_worktree_nested_in_the_session_is_checked_before_the_session_goes() {
+    let e = setup("nested");
+    commit(&e.main, ".gitignore", ".venv\nout/\n.claude/\n", "ignore .claude");
+    let (sid, path) = session(&e, "d0d00007");
+    let sub = path.join(".claude").join("worktrees").join("agent-a1");
+    git(&e.main, &["worktree", "add", "-q", "-b", "worktree-agent-a1", &sub.to_string_lossy(), &format!("s/{sid}")]);
+    std::fs::write(sub.join("draft.txt"), "draft\n").unwrap();
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("uncommitted"), "{v}");
+    commit(&sub, "draft.txt", "draft\n", "subagent work");
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 1, "{v}");
+    assert!(sub.join("draft.txt").is_file(), "{v}");
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", "sa000001", "--ref", "worktree-agent-a1", "--wait"]);
+    assert_eq!(v["state"], "landed", "{v}");
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!path.exists());
+    assert_eq!(git(&e.main, &["branch", "--list", "worktree-agent-a1"]), "");
+}
