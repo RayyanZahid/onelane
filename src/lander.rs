@@ -19,6 +19,7 @@ use crate::secrets;
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::io::Write;
 
 const MAX_CAS_TRIES: usize = 3;
 
@@ -121,6 +122,29 @@ impl<'a> Lander<'a> {
         pj(&self.state, "lander.lock")
     }
 
+    /// Did a merge that a dead lander started end? Two at once would leave the main checkout with files
+    /// of both. Waits up to 30 seconds. The caller holds the lander lock, so the mark is not its own.
+    fn merge_ended(&self) -> bool {
+        let t0 = now();
+        loop {
+            let mark = read_json(&self.merge_mark());
+            let (pid, age) = mark.as_ref().map_or((0, 0.0), |m| (u(m, "pid") as u32, now() - f(m, "started")));
+            // Pid 0: the lander died while it started git, and nobody knows the number.
+            let running = if pid == 0 { age < 10.0 } else { pid_alive(pid) };
+            if rules::may_merge(mark.is_some(), running, age > 300.0) {
+                return true;
+            }
+            if now() - t0 > 30.0 {
+                return false;
+            }
+            sleep(0.1);
+        }
+    }
+
+    fn merge_mark(&self) -> String {
+        pj(&self.state, "merge.json")
+    }
+
     fn daemon_alive(&self) -> bool {
         match read_json(&pj(&self.state, "daemon.json")) {
             Some(d) => pid_alive(u(&d, "pid") as u32),
@@ -137,10 +161,20 @@ impl<'a> Lander<'a> {
         write_json_atomic(&self.entry_path(&s(e, "session"), u(e, "n")), e)
     }
 
+    /// An entry file that stays empty is left by a submit that died. Reading it again would not help.
+    fn read_entry(&self, sid: &str, n: u64) -> Option<Value> {
+        let p = self.entry_path(sid, n);
+        let empty = std::fs::metadata(&p).map_or(false, |m| m.len() == 0);
+        if empty && mtime(&p).map_or(false, |t| now() - t > 5.0) {
+            return None;
+        }
+        read_json(&p).filter(|v| v.is_object())
+    }
+
     fn load(&self, entry_id: &str) -> Option<Value> {
         let (sid, n) = entry_id.rsplit_once('/')?;
         let n: u64 = n.parse().ok()?;
-        read_json(&self.entry_path(sid, n)).filter(|v| v.is_object())
+        self.read_entry(sid, n)
     }
 
     fn entry_numbers(&self, sid: &str) -> Vec<u64> {
@@ -158,11 +192,7 @@ impl<'a> Lander<'a> {
         let mut out = Vec::new();
         for sd in sids {
             for n in self.entry_numbers(&sd) {
-                if let Some(e) = read_json(&self.entry_path(&sd, n)) {
-                    if e.is_object() {
-                        out.push(e);
-                    }
-                }
+                out.extend(self.read_entry(&sd, n));
             }
         }
         out.sort_by_key(|e| (u(e, "seq"), u(e, "n")));
@@ -175,7 +205,11 @@ impl<'a> Lander<'a> {
         let mut n = self.entry_numbers(sid).into_iter().max().unwrap_or(0) + 1;
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(self.entry_path(sid, n)) {
-                Ok(_) => break,
+                Ok(mut f) => {
+                    // Not queued until its wip ref exists.
+                    let _ = f.write_all(json!({"entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "head": head, "state": "preparing"}).to_string().as_bytes());
+                    break;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
                 Err(e) => return Err(e.to_string()),
             }
@@ -258,8 +292,9 @@ impl<'a> Lander<'a> {
             if is_terminal(&cur) {
                 break;
             }
-            if !self.stopped() && !self.daemon_alive() {
-                // No daemon holds the queue, so drain it here.
+            if !self.stopped() {
+                // A running daemon holds the lock. When nobody does, drain the queue here. The pid in
+                // daemon.json alone proves nothing: the daemon may be dead and its number reused.
                 if let Some(lk) = Lock::acquire(&self.lock_path()) {
                     self.drain_once();
                     drop(lk);
@@ -267,6 +302,8 @@ impl<'a> Lander<'a> {
                     if is_terminal(&cur) || !wait {
                         break;
                     }
+                } else if !wait && self.daemon_alive() {
+                    break;
                 }
             } else if !wait {
                 break;
@@ -333,6 +370,10 @@ impl<'a> Lander<'a> {
             // The file can break while a lander runs, and then its gates are not known any more.
             if let Err(why) = crate::config::settings(&self.c.main) {
                 done.extend(hold("settings_broken", why));
+                break;
+            }
+            if !self.merge_ended() {
+                done.extend(hold("waiting_for_merge", "a git merge that an earlier lander started is still running in the main checkout".to_string()));
                 break;
             }
             // Another program may move the same trunk. Its lock is held from reading trunk to the
@@ -588,11 +629,17 @@ impl<'a> Lander<'a> {
     /// Check `cand` out, detached, into a fresh gate worktree with the same dependency links a
     /// session gets. A leftover from a crashed land is removed first.
     fn gate_tree(&self, cand: &str) -> Res<String> {
-        let dir = self.gate_dir();
-        self.drop_gate_tree(&dir);
-        if std::fs::symlink_metadata(&dir).is_ok() {
-            return Err(format!("the gate worktree {dir} is left from an earlier land and could not be removed"));
-        }
+        // On Windows a process that an earlier gate left behind holds its folder, so there can be a few.
+        let free = (1..10)
+            .map(|n| if n == 1 { self.gate_dir() } else { format!("{}{n}", self.gate_dir()) })
+            .filter(|d| {
+                self.drop_gate_tree(d);
+                std::fs::symlink_metadata(d).is_err()
+            })
+            .collect::<Vec<_>>();
+        let dir = free.first().cloned().ok_or_else(|| {
+            format!("the gate worktrees at {} are left from earlier lands and could not be removed", self.gate_dir())
+        })?;
         let main = &self.c.main;
         let admin = crate::wt::admin_lock(self.c)?;
         git_must(main, &["worktree", "add", "-q", "--no-checkout", "--detach", &dir, cand])?;
@@ -640,10 +687,16 @@ impl<'a> Lander<'a> {
             return ("moved", Vec::new(), String::new());
         }
         // LC_ALL=C keeps git's messages in English, because the refusal is read below.
+        // The merge can outlive this process, so leave a mark for the next lander.
+        let mark = |pid: u32| {
+            let _ = write_json_atomic(&self.merge_mark(), &json!({"pid": pid, "started": now()}));
+        };
+        mark(0);
         let p = git(
             &["merge", "--ff-only", "--no-autostash", "--no-stat", "-q", new],
-            &G { cwd: Some(&self.c.main), env: vec![("LC_ALL", "C".to_string())], ..Default::default() },
+            &G { cwd: Some(&self.c.main), env: vec![("LC_ALL", "C".to_string())], started: Some(&mark), ..Default::default() },
         );
+        let _ = std::fs::remove_file(self.merge_mark());
         let err = p.both();
         // git moves trunk last, so trunk says whether it landed, whatever git said about itself.
         if self.is_ancestor(new, &self.c.trunk_ref()) {

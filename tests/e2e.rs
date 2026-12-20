@@ -2454,3 +2454,97 @@ fn an_entry_does_not_end_as_bounced_before_its_session_can_be_told() {
     let (_, out) = run(&e, &path, &["hook", "prompt"], &env, Some(&serde_json::json!({"cwd": ps}).to_string()));
     assert!(out.contains("LANDING BOUNCE"), "{out}");
 }
+
+fn sleeper(seconds: u32) -> std::process::Child {
+    Command::new(python()).args(["-c", &format!("import time; time.sleep({seconds})")]).spawn().unwrap()
+}
+
+#[test]
+fn a_dead_daemons_number_does_not_stop_the_queue() {
+    let e = setup("reusedpid");
+    let mut other = sleeper(60);
+    let daemon = serde_json::json!({"pid": other.id(), "started": 0});
+    std::fs::write(e.main.join(".git/onelane/daemon.json"), daemon.to_string()).unwrap();
+    let (sid, path) = session(&e, "fc000009");
+    commit(&path, "b.txt", "b\n", "b");
+    let (_, v) = submit(&e, &sid, &[]);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(v["state"], "landed", "{v}");
+}
+
+#[test]
+fn a_process_left_by_a_gate_does_not_hold_the_queue() {
+    let e = setup("gateleft");
+    let gate = if cfg!(windows) { "start /b ping -n 60 127.0.0.1 & exit 0" } else { "sleep 60 & exit 0" };
+    let t0 = Instant::now();
+    for (i, id) in ["fc00000a", "fc00000b"].into_iter().enumerate() {
+        let (sid, path) = session(&e, id);
+        commit(&path, &format!("f{i}.txt"), "x\n", "work");
+        let (_, v) = submit(&e, &sid, &["--gate-cmd", gate]);
+        assert_eq!(v["state"], "landed", "{v}");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(45), "two lands took {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_lander_waits_for_the_merge_a_dead_one_left_running() {
+    let e = setup("mergeleft");
+    let (sid, path) = session(&e, "fc00000c");
+    commit(&path, "b.txt", "b\n", "b");
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let mark = e.main.join(".git/onelane/merge.json");
+    let mut merge = sleeper(4);
+    let t0 = Instant::now();
+    std::fs::write(&mark, serde_json::json!({"pid": merge.id(), "started": seconds}).to_string()).unwrap();
+    let waiter = std::thread::spawn(move || merge.wait()); // a process that nobody waits for still counts as alive
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert!(t0.elapsed() > Duration::from_millis(3500), "it did not wait: {:?}", t0.elapsed());
+    waiter.join().unwrap().unwrap();
+    assert!(!mark.exists(), "the mark goes with the merge");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_lander_leaves_word_of_its_merge() {
+    let e = setup("mergekill");
+    let (sid, path) = session(&e, "fc00000d");
+    commit(&path, "b.txt", "b\n", "b");
+    let (first, log) = (e.dir.join("first"), e.dir.join("log"));
+    let env = git_that(&e, &format!(
+        "case \"$*\" in *\"merge --ff-only\"*)\n if [ ! -f {0} ]; then touch {0}; sleep 3; $REAL \"$@\"; echo first >> {1}; exit 0; fi\n echo second >> {1};; esac",
+        first.display(), log.display()
+    ));
+    let mut one = Command::new(env!("CARGO_BIN_EXE_onelane"))
+        .args(["lander", "submit", "--session", &sid, "--ref", &format!("s/{sid}")])
+        .current_dir(&e.main).env("ONELANE_ROOT", &e.root).env("PATH", &env)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_for("the merge", || first.exists());
+    one.kill().unwrap();
+    one.wait().unwrap();
+    run(&e, &e.main, &["lander", "run", "--once"], &[("PATH", &env)], None);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(v[0]["state"], "landed", "{v}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "first", "the second lander started no merge of its own");
+    assert_eq!(git(&e.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn empty_entry_files_do_not_slow_the_queue() {
+    let e = setup("emptyentry");
+    let dir = e.main.join(".git/onelane/entries/gone0001");
+    std::fs::create_dir_all(&dir).unwrap();
+    let time = || {
+        let t0 = Instant::now();
+        onelane_ok(&e, &["lander", "run", "--once"]);
+        t0.elapsed()
+    };
+    let before = time();
+    for n in 1..=8 {
+        let f = std::fs::File::create(dir.join(format!("{n}.json"))).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+    let after = time();
+    assert!(after < before + Duration::from_secs(4), "reading the queue took {after:?}, and {before:?} before");
+}

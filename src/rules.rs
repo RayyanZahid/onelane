@@ -472,6 +472,16 @@ pub fn gates_passed(due: usize, passed: usize) -> (r: bool)
     passed >= due
 }
 
+/// May a lander move trunk, when the one before it left a mark that its `git merge` had started?
+/// `running`: that merge may still be writing the main checkout. `old`: the mark is so old that the
+/// process must be another one with the same number.
+pub fn may_merge(marked: bool, running: bool, old: bool) -> (r: bool)
+    ensures
+        r <==> (marked && running ==> old),
+{
+    !marked || !running || old
+}
+
 /// An entry may be recorded as landed, and its wip ref deleted, only when trunk holds its commit.
 pub fn may_record_landed(on_trunk: Answer) -> (r: bool)
     ensures

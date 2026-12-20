@@ -311,6 +311,8 @@ A gate command runs on the candidate, which is trunk with the submission replaye
 
 A gate given with one submission, by `--gate-cmd` or `ONELANE_GATE_CMD`, is stored with it and runs whichever process lands it.
 
+A gate command is done when it exits. A process it leaves running in the background doesn't hold up the queue. On Windows such a process can keep the folder in use, and then the next land uses `<root>.gate2`.
+
 Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
 
 Before version 0.4, gate commands ran in the main checkout, which still holds the old trunk. A test gate there tested code that had already passed, so a change that broke the tests could land. If you wrote gate commands for 0.3 that check out `$ONELANE_CANDIDATE` themselves, they still work. Set `"gate_on_candidate": false` only if a command must run in the main checkout.
@@ -483,6 +485,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `made.jsonl` | what each removed session committed and kept |
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
+| `merge.json` | there while the lander moves trunk, so the next lander waits for that merge if this one dies |
 
 ## Limits in version 0.6
 
@@ -500,7 +503,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 48 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 49 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 

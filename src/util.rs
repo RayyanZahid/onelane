@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
@@ -166,6 +167,8 @@ pub struct G<'a> {
     pub git_dir: Option<&'a str>,
     pub env: Vec<(&'a str, String)>,
     pub input: Option<&'a [u8]>,
+    /// Called with the process id as soon as git runs.
+    pub started: Option<&'a dyn Fn(u32)>,
 }
 
 /// Run git with every inherited GIT_* variable removed. onelane runs from hooks, where
@@ -200,6 +203,9 @@ pub fn git(args: &[&str], g: &G) -> Out {
         Ok(ch) => ch,
         Err(e) => return Out { code: 127, stdout: Vec::new(), stderr: format!("git: {e}").into_bytes() },
     };
+    if let Some(started) = g.started {
+        started(child.id());
+    }
     if let Some(inp) = g.input {
         if let Some(mut si) = child.stdin.take() {
             let _ = si.write_all(inp);
@@ -440,11 +446,40 @@ pub fn in_use(dir: &str) -> Answer {
     answer
 }
 
-/// Run a shell command with a time limit. Returns (exit code, stdout + stderr).
+/// Collect what `from` says in the background. The thread ends when it closes.
+fn collect(from: Option<impl Read + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let to = said.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut from = match from {
+            Some(f) => f,
+            None => return,
+        };
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if let Ok(mut t) = to.lock() {
+                        t.extend_from_slice(&buf[..n]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    });
+    (said, reader)
+}
+
+/// Run a shell command with a time limit. Returns (exit code, stdout + stderr). A process it leaves
+/// behind may hold its output open, and is not waited for.
 pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i32, String) {
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt;
+        // Else a process the command leaves behind keeps the pipe open that onelane's caller reads.
+        stop_inheriting_std_handles();
         let mut c = Command::new("cmd");
         c.arg("/C").raw_arg(cmd);
         c
@@ -469,22 +504,7 @@ pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i
         Ok(x) => x,
         Err(e) => return (127, e.to_string()),
     };
-    let mut so = child.stdout.take();
-    let mut se = child.stderr.take();
-    let t1 = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = so.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-    let t2 = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = se.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
+    let readers = [collect(child.stdout.take()), collect(child.stderr.take())];
     let t0 = now();
     let code = loop {
         match child.try_wait() {
@@ -500,8 +520,11 @@ pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i
             Err(_) => break -1,
         }
     };
-    let mut out = t1.join().unwrap_or_default();
-    out.extend(t2.join().unwrap_or_default());
+    let end = now() + 2.0; // what the command itself wrote is in the pipe already
+    while now() < end && readers.iter().any(|(_, r)| !r.is_finished()) {
+        sleep(0.02);
+    }
+    let out: Vec<u8> = readers.iter().flat_map(|(said, _)| said.lock().map(|t| t.clone()).unwrap_or_default()).collect();
     (code, String::from_utf8_lossy(&out).into_owned())
 }
 

@@ -49,6 +49,7 @@ BREAKS = {
     "bounce-nobody-hears": ("        Answer::Yes => false,\n        _ => told,", "        Answer::Yes => false,\n        _ => true,"),
     "wip-dropped-unsaved": ("Answer::Yes => saved,", "Answer::Yes => true,"),
     "gate-skipped": ("    passed >= due\n}", "    passed >= 0\n}"),
+    "two-merges-at-once": ("!marked || !running || old", "!marked || running || old"),
     "landed-without-proof": ("match on_trunk {\n        Answer::Yes => true,\n        _ => false,", "match on_trunk {\n        Answer::Yes => true,\n        _ => true,"),
 }
 
