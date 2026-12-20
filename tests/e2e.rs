@@ -1891,3 +1891,96 @@ fn broken_settings_stop_every_land_and_the_person_is_told() {
     assert!(waiting.wait().unwrap().success());
     assert!(std::fs::read_to_string(e.main.join("a.txt")).unwrap().starts_with("ONE"), "it lands once the file is fixed");
 }
+
+fn text(dir: &Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file)).unwrap()
+}
+
+/// A session changes a.txt, trunk moves first, and the change lands by replay.
+fn land_by_replay(e: &Env, id: &str) -> (String, PathBuf) {
+    let (sid, path) = session(e, id);
+    commit(&path, "a.txt", "one\nSESSION\nthree\n", "session edit");
+    commit(&e.main, "other.txt", "x\n", "trunk moves");
+    assert_eq!(submit(e, &sid, &[]).1["state"], "landed");
+    (sid, path)
+}
+
+#[test]
+fn a_later_land_does_not_undo_a_revert() {
+    let e = setup("revert");
+    let (sid, path) = land_by_replay(&e, "fa000002");
+    git(&e.main, &["revert", "--no-edit", "HEAD"]);
+    commit(&path, "more.txt", "more\n", "unrelated");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert_eq!(text(&e.main, "more.txt"), "more\n");
+    assert_eq!(text(&e.main, "a.txt"), "one\ntwo\nthree\n", "the revert stands");
+}
+
+#[test]
+fn a_session_does_not_conflict_with_its_own_landed_commits() {
+    let e = setup("ownwork");
+    let (sid, path) = session(&e, "fa000003");
+    commit(&path, "a.txt", "one\nv1\nthree\n", "v1");
+    commit(&path, "a.txt", "one\nv2\nthree\n", "v2");
+    commit(&e.main, "other.txt", "x\n", "trunk moves");
+    assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+    commit(&path, "a.txt", "one\nv3\nthree\n", "v3");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert_eq!(text(&e.main, "a.txt"), "one\nv3\nthree\n");
+}
+
+#[test]
+fn a_land_never_written_down_is_not_made_again_after_a_revert() {
+    let e = setup("crashrevert");
+    let (sid, _) = land_by_replay(&e, "fa000004");
+    // The lander died between moving trunk and writing the entry.
+    let entry = e.main.join(format!(".git/onelane/entries/{sid}/1.json"));
+    let was = std::fs::read_to_string(&entry).unwrap().replace("\"landed\"", "\"queued\"");
+    std::fs::write(&entry, was).unwrap();
+    git(&e.main, &["revert", "--no-edit", "HEAD"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert!(std::fs::read_to_string(&entry).unwrap().contains("\"landed\""));
+    assert_eq!(text(&e.main, "a.txt"), "one\ntwo\nthree\n", "the revert stands");
+}
+
+fn onelane_ok(e: &Env, args: &[&str]) -> String {
+    let (code, out) = run(e, &e.main, args, &[], None);
+    assert_eq!(code, 0, "{out}");
+    out
+}
+
+#[test]
+fn an_older_submission_does_not_land_after_a_newer_one() {
+    for keeps in [false, true] {
+        let e = setup("overtaken");
+        let (sid, path) = session(&e, "fa000005");
+        std::fs::write(path.join("unwanted.txt"), "remove me\n").unwrap();
+        commit(&path, "a.txt", "ONE\ntwo\nthree\n", "first version");
+        std::fs::write(e.main.join("a.txt"), "dirty\n").unwrap();
+        let branch = format!("s/{sid}");
+        let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "2"]);
+        assert_eq!(v["state"], "queued", "{v}");
+        if keeps {
+            commit(&path, "b.txt", "b\n", "the first commit stays, and one more follows");
+        } else {
+            git(&path, &["rm", "-q", "unwanted.txt"]);
+            git(&path, &["commit", "-q", "--amend", "-m", "second version"]);
+        }
+        git(&e.main, &["checkout", "--", "a.txt"]);
+        let (_, v) = submit(&e, &sid, &[]);
+        assert_eq!(v["state"], "landed", "{v}");
+        std::thread::sleep(Duration::from_millis(2300));
+        onelane_ok(&e, &["lander", "run", "--once"]);
+        let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+        let first = &v[0];
+        if keeps {
+            assert_eq!(first["state"], "landed", "the newer one carried it: {v}");
+        } else {
+            assert_eq!(first["reason"], "overtaken", "{v}");
+            assert!(!e.main.join("unwanted.txt").exists(), "the file the session took out stays out");
+            git(&e.main, &["rev-parse", "--verify", first["ref"].as_str().unwrap()]); // and is still findable
+        }
+    }
+}

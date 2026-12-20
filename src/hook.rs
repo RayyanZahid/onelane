@@ -498,7 +498,9 @@ fn bounce_text(c: &Cfg, w: &Wt, child: bool) -> Option<(String, String)> {
         );
         return Some((text, id));
     }
-    let steps = if reason == "merge_commit" {
+    let steps = if reason == "overtaken" {
+        "Nothing to do, unless one of those commits is still wanted.".to_string()
+    } else if reason == "merge_commit" {
         format!(
             "This branch holds a merge commit, which the lander can't replay. Flatten it in this worktree ({}):\n  {}\n\
              Do not rebase: a rebase drops the merge commit and any work only it holds.\n\
