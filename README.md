@@ -290,6 +290,8 @@ The reason `main_dirty_overlap` means your main checkout has uncommitted edits t
 
 The reason `merge_commit` means the branch holds a merge commit, which the lander can't replay. The bounce shows how to turn the branch into one plain commit with the same files. Don't rebase it, because a rebase drops the merge commit and any work only it holds.
 
+The reason `overtaken` means a newer submission from the same session landed while this one was waiting, and this one would still have changed trunk. Landing it could bring back something the session has since taken out. Its commits stay on the branch named in `ref`, so cherry-pick any you still want.
+
 The reason `gate_failed` means a gate refused the commit. The detail field says which one.
 
 ## The gates
@@ -448,6 +450,12 @@ Gate commands run in a checkout of the candidate instead of the main checkout. S
 
 There are more hooks to register: `post-tool`, and the optional `subagent-stop`, `worktree-create` and `worktree-remove`. See "Set up a repository".
 
+## Upgrading from a version before 0.5.1
+
+When trunk has moved, the lander replays a session's commit under a new id. Since 0.5.1 it writes that id to `.git/onelane/landed/<commit>`, and that record is how onelane knows the commit has landed. Commits replayed by an older version have no record, which matters for a session that was already open when you upgraded.
+
+If somebody reverts one of those older commits on trunk, that session's next submission can bring it back. So can `onelane wt sweep --submit-unlanded`. To avoid it, finish your open sessions before you upgrade, and remove a worktree whose work is all on trunk with `onelane wt remove --session <id> --force --force-branch`.
+
 ## How to turn it off
 
 Start `claude` the normal way, without `onelane start`, and the hooks stay silent. Setting `ONELANE=0` makes `onelane start` open `claude` in the main checkout.
@@ -462,6 +470,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 |---|---|
 | `entries/<session>/<n>.json` | one file per submission |
 | `bounces/<session>.json` | the latest bounce and its history |
+| `landed/<commit>` | the trunk commits that carry a session's commit |
 | `worktrees/<session>.json` | what onelane knows about each worktree |
 | `ports.json` | which session holds which block of ports |
 | `spare.json`, `spare.lock` | the spare worktree, and the lock held while one is made |
@@ -477,6 +486,8 @@ A branch with a merge commit bounces unless trunk can fast-forward to it. Flatte
 
 Two sessions that edit the same lines find out only when the second one lands and bounces. onelane gives no warning while they work.
 
+Before onelane deletes a worktree it checks for uncommitted edits. An edit made in the few milliseconds between that check and the delete is lost. A commit made then is refused, so you see the error.
+
 The credential check is small. Add your own scanner as a gate command if you need wider coverage.
 
 ## What is proven, and what is tested?
@@ -485,7 +496,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 25 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 38 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 
