@@ -478,6 +478,8 @@ pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i
     #[cfg(windows)]
     let mut c = {
         use std::os::windows::process::CommandExt;
+        // Else a process the command leaves behind keeps the pipe open that onelane's caller reads.
+        stop_inheriting_std_handles();
         let mut c = Command::new("cmd");
         c.arg("/C").raw_arg(cmd);
         c
