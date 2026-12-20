@@ -7,6 +7,7 @@ mod config;
 mod hook;
 mod keep;
 mod lander;
+mod rules;
 mod secrets;
 mod start;
 mod util;

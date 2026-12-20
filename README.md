@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.4.0`.
+Check the install with `onelane version`. It prints `onelane 0.5.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -251,6 +251,8 @@ The usual reason is `conflict`, which means trunk changed the same lines. The fi
 
 The reason `main_dirty_overlap` means your main checkout has uncommitted edits to a file the land touches. The lander never overwrites those edits. The background worker the Stop hook started keeps retrying after 2, 4, 8, 16 and 32 seconds, and bounces after the sixth try. The worker keeps going after the session ends, so the land goes through if you commit or undo your edit within about a minute. After the bounce, the hourly sweep below lands it once the main checkout is clean.
 
+The reason `merge_commit` means the branch holds a merge commit, which the lander can't replay. The bounce shows how to turn the branch into one plain commit with the same files. Don't rebase it, because a rebase drops the merge commit and any work only it holds.
+
 The reason `gate_failed` means a gate refused the commit. The detail field says which one.
 
 ## The gates
@@ -335,7 +337,9 @@ onelane lander resume
 
 Removing a worktree is the risky step, so onelane is careful there.
 
-It refuses to remove a worktree with uncommitted changes or with commits that are missing from trunk. The flag `--force` overrides that, and even then the branch stays unless you add `--force-branch`.
+It refuses to remove a worktree with uncommitted changes or with commits that are missing from trunk. It checks the commit the worktree is on as well as its branch, so work on a detached HEAD counts. When git can't answer, the worktree stays. The flag `--force` overrides that, and even then the branch stays unless you add `--force-branch`. A forced removal first saves a commit that isn't on trunk under `refs/rescue/`.
+
+Versions before 0.5 could delete committed work in three cases: a merge commit that held its own edits, a commit on a detached HEAD, and a worktree whose branch had been deleted. Please upgrade.
 
 It unlinks every junction and symlink before it deletes anything. On Windows, `git worktree remove` follows a junction and empties the folder it points at. That would wipe your shared `.venv` or `node_modules`.
 
@@ -385,14 +389,22 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
 
-## Limits in version 0.4
+## Limits in version 0.5
 
-A branch with a merge commit bounces. Rebase it into a straight line first.
+A branch with a merge commit bounces unless trunk can fast-forward to it. Flatten it first, with the steps the bounce shows.
 
 Two sessions that edit the same lines find out only when the second one lands and bounces. onelane gives no warning while they work.
 `onelane start` passes `--resume` through to `claude`, and Claude Code lists transcripts by starting folder. A session started in one worktree therefore shows up only when you resume from that worktree.
 
 The credential check is small. Add your own scanner as a gate command if you need wider coverage.
+
+## What is proven, and what is tested?
+
+The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean and its commit and branch are both on trunk, and that an unclear answer keeps it. The program runs the same functions that were proven.
+
+The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
+
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 19 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 

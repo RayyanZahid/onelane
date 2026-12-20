@@ -10,6 +10,7 @@
 
 use crate::config::{Cfg, Over};
 use crate::lander::Lander;
+use crate::rules::{self, Answer, Stop};
 use crate::util::*;
 use crate::wt;
 use serde_json::{json, Value};
@@ -109,14 +110,14 @@ fn state_path(c: &Cfg, kind: &str, sid: &str) -> String {
     pj(&pj(&pj(&c.state_dir(), "hook"), kind), &format!("{sid}.json"))
 }
 
-/// Commits on HEAD whose patch is not yet on trunk. `git cherry` matches by patch id, so a
-/// commit the lander replayed (new sha, same patch) counts as landed.
-fn unlanded(c: &Cfg, cwd: &str) -> Option<Vec<String>> {
-    let o = git_in(cwd, &["cherry", &c.trunk, "HEAD"]);
+/// The commit the worktree is on, and whether everything it holds is on trunk.
+fn head_landed(c: &Cfg, cwd: &str) -> (String, Answer) {
+    let o = git_in(cwd, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
     if !o.ok() {
-        return None;
+        return (String::new(), Answer::Unknown);
     }
-    Some(o.raw().lines().filter(|l| l.starts_with('+')).map(|l| l[1..].trim().to_string()).collect())
+    let a = wt::landed_commit(c, &o.text());
+    (o.text(), a)
 }
 
 // ------------------------------------------------------------------ Stop
@@ -149,8 +150,9 @@ pub fn stop() -> i32 {
     }
     let raw = st.raw();
     let lines: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+    let blocked_already = data["stop_hook_active"].as_bool() == Some(true);
     if !lines.is_empty() {
-        if data["stop_hook_active"].as_bool() == Some(true) {
+        if rules::stop(Answer::No, blocked_already, Answer::Unknown, false) != Stop::Block {
             // Already blocked once this turn and still dirty: don't loop. The next Stop blocks again.
             eprintln!("[onelane] {} file(s) still uncommitted in {}; not blocking again this turn", lines.len(), w.wt);
             return 0;
@@ -181,13 +183,9 @@ pub fn stop() -> i32 {
         return 0;
     }
 
-    let head = git_in(&w.wt, &["rev-parse", "HEAD"]).text();
-    let pending = match unlanded(&c, &w.wt) {
-        Some(p) => p,
-        None => return 0,
-    };
-    if head.is_empty() || pending.is_empty() {
-        return 0; // nothing ahead of trunk
+    let (head, landed) = head_landed(&c, &w.wt);
+    if head.is_empty() {
+        return 0; // no commit to land
     }
     let sp = state_path(&c, "submitted", &w.sid);
     let prev = read_json(&sp).unwrap_or_else(|| json!({}));
@@ -195,8 +193,9 @@ pub fn stop() -> i32 {
     // A worker that never started, or died before writing its result, leaves "spawned"
     // behind. After ten minutes that state no longer means a submit is under way.
     let stale_spawn = prev["state"].as_str() == Some("spawned") && now() - prev["ts"].as_f64().unwrap_or(0.0) > 600.0;
-    if same_head && prev["state"].as_str() != Some("queued") && !stale_spawn {
-        return 0; // this exact HEAD was already handled
+    let handled = same_head && prev["state"].as_str() != Some("queued") && !stale_spawn;
+    if rules::stop(Answer::Yes, blocked_already, landed, handled) != Stop::Submit {
+        return 0; // nothing ahead of trunk, or this exact commit was already answered
     }
     let (n, rf) = if same_head {
         // Still queued (a dirty main checkout, say): submit is idempotent and drains the queue again.
@@ -223,11 +222,11 @@ pub fn stop() -> i32 {
         }
     }
     let _ = write_json_atomic(&sp, &json!({"sid": w.sid, "head": head, "n": n, "ref": rf, "state": "spawned", "ts": now()}));
-    let job = json!({"sid": w.sid, "ref": rf, "head": head, "main": w.main, "commits": pending.len()});
+    let job = json!({"sid": w.sid, "ref": rf, "head": head, "main": w.main});
     // cwd is the main checkout, so the worker never pins the session worktree open.
     let pid = spawn_detached(&["hook".to_string(), "worker-submit".to_string(), job.to_string()], &w.main);
     log(&c, json!({"event": "spawned", "job": job, "worker_pid": pid}));
-    eprintln!("[onelane] submitted {rf} ({} commit(s)) in the background", pending.len());
+    eprintln!("[onelane] submitted {rf} in the background");
     0
 }
 
@@ -366,20 +365,33 @@ fn show_bounce(event: &str) -> i32 {
     let reason = bounce["reason"].as_str().unwrap_or("unknown");
     let detail = bounce["detail"].as_str().map(|d| format!(" ({})", head_chars(d, 300))).unwrap_or_default();
     let fix = bounce["fix"].as_str().map(|f| format!("Lander's fix: {}\n\n", head_chars(f, 400))).unwrap_or_default();
+    let steps = if reason == "merge_commit" {
+        format!(
+            "This branch holds a merge commit, which the lander can't replay. Flatten it in this worktree ({}):\n  {}\n\
+             Do not rebase: a rebase drops the merge commit and any work only it holds.\n\
+             Then end your turn: the Stop hook submits the new commit.",
+            w.wt,
+            crate::lander::FLATTEN.replace("{trunk}", &c.trunk)
+        )
+    } else {
+        format!(
+            "Trunk moved after you branched. Fix it in this worktree ({}):\n  onelane wt sync\n  \
+             # resolve each file listed above, then: git add <file> && git rebase --continue\n  \
+             # (a gate failure, as opposed to a conflict: fix the failure and commit)\n\
+             Then end your turn: the Stop hook resubmits the rebased branch.\n\
+             If it bounces again, trunk moved again; sync once more.",
+            w.wt
+        )
+    };
     let ctx = format!(
-        "LANDING BOUNCE: your submission {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n{}\
-         Trunk moved after you branched. Fix it in this worktree ({}):\n  onelane wt sync\n  \
-         # resolve each file listed above, then: git add <file> && git rebase --continue\n  \
-         # (a gate failure, as opposed to a conflict: fix the failure and commit)\n\
-         Then end your turn: the Stop hook resubmits the rebased branch.\n\
-         If it bounces again, trunk moved again; sync once more. Don't force anything onto {}, and don't commit in the main checkout.",
+        "LANDING BOUNCE: your submission {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n{}{} Don't force anything onto {}, and don't commit in the main checkout.",
         bounce["ref"].as_str().unwrap_or(""),
         c.trunk,
         reason,
         detail,
         file_list,
         fix,
-        w.wt,
+        steps,
         c.trunk
     );
     // Output first, ack second: a hook killed in between shows the bounce again next prompt.
@@ -580,11 +592,13 @@ pub fn session_end() -> i32 {
             return 0;
         }
     }
-    let dirty = git_in(&w.wt, &["status", "--porcelain"]).raw().lines().filter(|l| !l.is_empty()).count();
-    let pending = unlanded(&c, &w.wt).map(|p| p.len()).unwrap_or(1);
-    let keep_own = dirty > 0 || pending > 0;
+    let st = git_in(&w.wt, &["status", "--porcelain"]);
+    let clean = st.ok() && st.text().is_empty();
+    let (_, landed) = head_landed(&c, &w.wt);
+    // The worker asks wt::remove, which checks all of this again. This only saves a pointless start.
+    let keep_own = !clean || landed != Answer::Yes;
     if keep_own {
-        log(&c, json!({"event": "kept", "sid": w.sid, "dirty": dirty, "unlanded": pending, "reason": why}));
+        log(&c, json!({"event": "kept", "sid": w.sid, "clean": clean, "landed": format!("{landed:?}"), "reason": why}));
     }
     // The worker also retires the worktrees this session's subagents worked in, once landed.
     let job = json!({"sid": w.sid, "wt": w.wt, "main": w.main, "children_only": keep_own});

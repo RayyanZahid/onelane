@@ -13,6 +13,7 @@
 use crate::config::Cfg;
 use crate::keep;
 use crate::lander::Lander;
+use crate::rules::{self, Answer, Facts, Keep, Sweep};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -143,6 +144,8 @@ pub fn find_node_modules(c: &Cfg, sparse: bool) -> Vec<String> {
 pub struct Reg {
     pub path: String,
     pub branch: Option<String>,
+    /// The commit the worktree is on, on a branch or not.
+    pub head: Option<String>,
 }
 
 pub fn meta_dir(c: &Cfg) -> String {
@@ -165,8 +168,13 @@ pub fn registered(repo: &str) -> Res<HashMap<String, Reg>> {
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             let k = ckey(p);
-            out.insert(k.clone(), Reg { path: norm(p), branch: None });
+            out.insert(k.clone(), Reg { path: norm(p), branch: None, head: None });
             cur = Some(k);
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
+                // An unborn branch shows as zeros: there is no commit to lose.
+                r.head = Some(h.trim().to_string()).filter(|x| x.bytes().any(|b| b != b'0'));
+            }
         } else if let Some(b) = line.strip_prefix("branch ") {
             if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
                 r.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
@@ -410,42 +418,67 @@ pub fn link_shared(c: &Cfg, path: &str, sparse: bool) -> Res<Vec<String>> {
 
 // ------------------------------------------------------------------ status
 
-/// True when every commit on the branch is on trunk: an ancestor (a fast-forward land), or
-/// every commit patch-equivalent to one on trunk, which is what a replayed land leaves.
-pub fn branch_landed(c: &Cfg, branch: &str) -> bool {
-    let b = format!("refs/heads/{branch}");
+/// Is everything `commit` holds on trunk? An ancestor of trunk is (a fast-forward land), and so is
+/// a commit whose every patch is there, which is what a replayed land leaves. rules::landed decides.
+pub fn landed_commit(c: &Cfg, commit: &str) -> Answer {
     let t = c.trunk_ref();
-    if git_in(&c.main, &["merge-base", "--is-ancestor", &b, &t]).ok() {
-        return true;
+    let ancestor = match git_in(&c.main, &["merge-base", "--is-ancestor", commit, &t]).code {
+        0 => Answer::Yes,
+        1 => Answer::No,
+        _ => Answer::Unknown,
+    };
+    if ancestor != Answer::No {
+        return rules::landed(ancestor, Answer::Unknown, Answer::Unknown);
     }
-    let p = git_in(&c.main, &["cherry", &t, &b]);
-    p.ok() && !p.raw().lines().any(|l| l.starts_with('+'))
+    let m = git_in(&c.main, &["rev-list", "--merges", "--max-count=1", &format!("{t}..{commit}")]);
+    let has_merge = match (m.ok(), m.text().is_empty()) {
+        (false, _) => Answer::Unknown,
+        (true, true) => Answer::No,
+        (true, false) => Answer::Yes,
+    };
+    let p = git_in(&c.main, &["cherry", &t, commit]);
+    let all_replayed = match (p.ok(), p.raw().lines().any(|l| l.starts_with('+'))) {
+        (false, _) => Answer::Unknown,
+        (true, true) => Answer::No,
+        (true, false) => Answer::Yes,
+    };
+    rules::landed(ancestor, has_merge, all_replayed)
 }
 
 fn branch_exists(c: &Cfg, branch: &str) -> bool {
-    git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok()
+    // Only exit 1 says the ref is absent. Any other failure is treated as present and then unknown.
+    git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).code != 1
 }
 
-struct St {
-    exists: bool,
-    dirty: Option<bool>,
-    landed: Option<bool>,
-}
-
-fn status(c: &Cfg, path: &str, branch: Option<&str>) -> St {
+/// Everything the rules need to know about one worktree.
+fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
     let exists = Path::new(path).is_dir();
-    let mut dirty = None;
+    let mut clean = Answer::Unknown;
     if exists {
         let p = git_in(path, &["status", "--porcelain", "--ignore-submodules"]);
         if p.ok() {
-            dirty = Some(!p.text().is_empty());
+            clean = if p.text().is_empty() { Answer::Yes } else { Answer::No };
         }
     }
-    let landed = match branch {
-        Some(b) if branch_exists(c, b) => Some(branch_landed(c, b)),
-        _ => None,
-    };
-    St { exists, dirty, landed }
+    Facts {
+        exists,
+        clean,
+        head_known: head.is_some(),
+        head: head.map_or(Answer::Unknown, |h| landed_commit(c, h)),
+        branch: if branch_exists(c, branch) { Some(landed_commit(c, &format!("refs/heads/{branch}"))) } else { None },
+    }
+}
+
+fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
+    let at = head_chars(head.unwrap_or("unknown"), 8);
+    match k {
+        Keep::Dirty => "dirty: uncommitted changes in the worktree (commit and submit, or --force)".to_string(),
+        Keep::StatusUnreadable => "status unreadable: git status failed, so the worktree may hold uncommitted work (fix it, or --force)".to_string(),
+        Keep::BranchUnlanded => format!("unlanded: {branch} is not contained in {} (submit it, or --force)", c.trunk),
+        Keep::BranchUnknown => format!("unlanded: git could not say whether {branch} is contained in {} (fix it, or --force)", c.trunk),
+        Keep::HeadUnlanded => format!("unlanded: the worktree is on commit {at}, which is not contained in {} (submit it, or --force)", c.trunk),
+        Keep::HeadUnknown => format!("unlanded: git could not say whether commit {at} is contained in {} (fix it, or --force)", c.trunk),
+    }
 }
 
 // ------------------------------------------------------------------ remove
@@ -473,15 +506,10 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         .and_then(|i| i.branch.clone())
         .or_else(|| meta["branch"].as_str().map(|b| b.to_string()))
         .unwrap_or_else(|| format!("s/{sid}"));
-    let st = status(c, &path, Some(&branch));
+    let head = info.and_then(|i| i.head.clone());
     if !force {
-        if st.dirty == Some(true) {
-            return Ok(json!({"ok": false, "sid": sid, "path": path,
-                             "reason": "dirty: uncommitted changes in the worktree (commit and submit, or --force)"}));
-        }
-        if st.landed == Some(false) {
-            return Ok(json!({"ok": false, "sid": sid, "path": path,
-                             "reason": format!("unlanded: {branch} is not contained in {} (submit it, or --force)", c.trunk)}));
+        if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
+            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
         }
     }
 
@@ -500,6 +528,23 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         // The record is a finding aid. Never block a removal on it.
         recorded = keep::record(c, &sid, &path, Some(&branch), kept.as_ref(), meta["claude_session_id"].as_str()).is_ok();
         let _ = keep::prune_kept(&wt_root, 30.0);
+    }
+
+    // The copy above can take a while. Look again, so an edit or a commit made meanwhile is seen.
+    let now_info = registered(&c.main)?.remove(&ckey(&path));
+    let head = now_info.as_ref().and_then(|i| i.head.clone());
+    let branch = now_info.and_then(|i| i.branch).unwrap_or(branch);
+    let mut rescued: Option<String> = None;
+    if !force {
+        if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
+            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
+        }
+    } else if let Some(h) = &head {
+        if rules::needs_rescue(true, landed_commit(c, h)) {
+            let r = format!("refs/rescue/{sid}-{}", head_chars(h, 8));
+            git_must(&c.main, &["update-ref", &r, h])?;
+            rescued = Some(r);
+        }
     }
 
     let mut unlinked: Vec<String> = Vec::new();
@@ -530,7 +575,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     let mut branch_deleted = false;
     let mut branch_kept: Option<String> = None;
     if branch_exists(c, &branch) {
-        if branch_landed(c, &branch) || force_branch {
+        if rules::may_delete_branch(landed_commit(c, &format!("refs/heads/{branch}")), force_branch) {
             branch_deleted = git_in(&c.main, &["branch", "-D", &branch]).ok();
         } else {
             branch_kept = Some(format!("{branch} is not contained in {} (unlanded work kept)", c.trunk));
@@ -546,6 +591,9 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     }
     if recorded {
         res["recorded"] = json!(true);
+    }
+    if let Some(r) = rescued {
+        res["rescued"] = json!(r);
     }
     if let Some(b) = branch_kept {
         res["branch_kept"] = json!(b);
@@ -579,14 +627,32 @@ fn last_activity(path: &str) -> Option<f64> {
     stamps.into_iter().fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))))
 }
 
-fn row(c: &Cfg, path: &str, branch: Option<&str>, meta: Option<&Value>, is_registered: bool) -> Value {
+fn row(c: &Cfg, path: &str, branch: Option<&str>, head: Option<&str>, meta: Option<&Value>, is_registered: bool) -> (Value, Facts) {
     let empty = json!({});
     let meta = meta.unwrap_or(&empty);
     let path = norm(path);
-    let st = status(c, &path, branch);
+    let sid = meta["sid"].as_str().map(|x| x.to_string()).unwrap_or_else(|| basename(&path));
+    let own = meta["branch"].as_str().map(|b| b.to_string()).unwrap_or_else(|| format!("s/{sid}"));
+    let f = facts(c, &path, head, branch.unwrap_or(&own));
+    let yes_no = |a: Answer| match a {
+        Answer::Yes => json!(true),
+        Answer::No => json!(false),
+        Answer::Unknown => Value::Null,
+    };
+    // Landed means both the commit the worktree is on and its branch.
+    let both = match (f.branch, f.head_known, f.head) {
+        (Some(Answer::No), _, _) | (_, true, Answer::No) => Answer::No,
+        (Some(Answer::Unknown), _, _) | (_, true, Answer::Unknown) | (None, false, _) => Answer::Unknown,
+        _ => Answer::Yes,
+    };
+    let dirty = match f.clean {
+        Answer::Yes => json!(false),
+        Answer::No => json!(true),
+        Answer::Unknown => Value::Null,
+    };
     let pid = meta["pid"].as_u64();
     let mut alive: Option<bool> = pid.map(|p| pid_alive(p as u32));
-    let last = if st.exists { last_activity(&path) } else { None };
+    let last = if f.exists { last_activity(&path) } else { None };
     let window_h = envs("ONELANE_ACTIVE_HOURS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(ACTIVE_HOURS);
     if alive != Some(true) {
         if let Some(l) = last {
@@ -595,15 +661,19 @@ fn row(c: &Cfg, path: &str, branch: Option<&str>, meta: Option<&Value>, is_regis
             }
         }
     }
-    let sid = meta["sid"].as_str().map(|x| x.to_string()).unwrap_or_else(|| basename(&path));
-    json!({
+    let v = json!({
         "sid": sid, "path": path, "branch": branch, "pid": pid, "alive": alive, "last_activity": last,
         "created": meta["created"], "last_open": meta["last_open"], "registered": is_registered,
-        "exists": st.exists, "dirty": st.dirty, "landed": st.landed,
-    })
+        "exists": f.exists, "dirty": dirty, "landed": yes_no(both), "head": head,
+    });
+    (v, f)
 }
 
 pub fn list_wt(c: &Cfg) -> Res<Vec<Value>> {
+    Ok(rows(c)?.into_iter().map(|r| r.0).collect())
+}
+
+fn rows(c: &Cfg) -> Res<Vec<(Value, Facts)>> {
     let md = meta_dir(c);
     let mut metas: HashMap<String, Value> = HashMap::new();
     for nm in list_dir_names(&md) {
@@ -631,14 +701,14 @@ pub fn list_wt(c: &Cfg) -> Res<Vec<Value>> {
         if m.is_none() && !k.starts_with(&root_k) {
             continue; // not a session worktree (a subagent's isolated checkout, say): leave it alone
         }
-        rows.push(row(c, &info.path, info.branch.as_deref(), m.as_ref(), true));
+        rows.push(row(c, &info.path, info.branch.as_deref(), info.head.as_deref(), m.as_ref(), true));
     }
     let mut left: Vec<(String, Value)> = metas.into_iter().collect();
     left.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, m) in left {
         // metadata with no registered worktree: a crashed create, or a manual delete
         let p = m["path"].as_str().unwrap_or("").to_string();
-        rows.push(row(c, &p, m["branch"].as_str(), Some(&m), false));
+        rows.push(row(c, &p, m["branch"].as_str(), None, Some(&m), false));
     }
     Ok(rows)
 }
@@ -650,6 +720,13 @@ pub fn sync(c: &Cfg, path: &str) -> Value {
     let fetch = git_in(path, &["fetch", "-q", "--refmap=", &c.common, &c.trunk]);
     if !fetch.ok() {
         return json!({"ok": false, "step": "fetch", "detail": fetch.err()});
+    }
+    // A plain rebase drops merge commits, and any work only they hold goes with them.
+    let m = git_in(path, &["rev-list", "--merges", "--max-count=1", "FETCH_HEAD..HEAD"]);
+    if !m.ok() || !m.text().is_empty() {
+        return json!({"ok": false, "step": "merge_commit",
+                      "detail": "this branch holds a merge commit, and a rebase would drop its content",
+                      "hint": crate::lander::FLATTEN.replace("{trunk}", &c.trunk)});
     }
     let r = git_in(path, &["rebase", "-q", "FETCH_HEAD"]);
     if !r.ok() {
@@ -735,44 +812,44 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
     let mut removed: Vec<Value> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
     let t = now();
-    for mut r in list_wt(c)? {
+    for (mut r, f) in rows(c)? {
         let sid = r["sid"].as_str().unwrap_or("").to_string();
         let path = r["path"].as_str().unwrap_or("").to_string();
-        if r["alive"].as_bool() == Some(true) {
-            r["why"] = json!("session alive");
-            kept.push(r);
-            continue;
+        // With no pid recorded, how long it sat idle decides.
+        let mut ts = [r["created"].as_f64(), r["last_open"].as_f64()].iter().flatten().cloned().reduce(f64::max);
+        if ts.is_none() && f.exists {
+            ts = mtime(&path);
         }
-        if r["alive"].is_null() {
-            // no pid recorded: fall back to idle time
-            let mut ts = [r["created"].as_f64(), r["last_open"].as_f64()].iter().flatten().cloned().fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))));
-            if ts.is_none() && r["exists"].as_bool() == Some(true) {
-                ts = mtime(&path);
-            }
-            if let Some(x) = ts {
-                if t - x < idle_hours * 3600.0 {
-                    r["why"] = json!(format!("no pid; idle < {idle_hours}h"));
-                    kept.push(r);
-                    continue;
+        let recent = ts.map_or(false, |x| t - x < idle_hours * 3600.0);
+        let why = match rules::sweep(r["alive"].as_bool(), recent, f) {
+            Sweep::Remove => None,
+            Sweep::Live => Some("session alive".to_string()),
+            Sweep::Recent => Some(format!("no pid; idle < {idle_hours}h")),
+            Sweep::Dirty => {
+                // Uncommitted edits are never discarded, and they are not left unseen either.
+                if r["last_activity"].as_f64().map_or(true, |l| t - l > 24.0 * 3600.0) {
+                    r["needs_human"] = json!(true);
                 }
+                Some("session gone but worktree dirty".to_string())
             }
-        }
-        if r["dirty"].as_bool() == Some(true) {
-            // Uncommitted edits are never discarded, and they are not left unseen either.
-            let idle_h = r["last_activity"].as_f64().map(|l| (t - l) / 3600.0);
-            r["why"] = json!("session gone but worktree dirty");
-            if idle_h.map_or(true, |h| h > 24.0) {
+            Sweep::Unreadable => {
                 r["needs_human"] = json!(true);
+                Some("session gone but git status unreadable".to_string())
             }
-            kept.push(r);
-            continue;
-        }
-        if r["landed"].as_bool() == Some(false) {
-            // A session that died between its commit and the next Stop never submitted.
-            if submit_unlanded && !dry_run {
-                r["submitted"] = submit_orphan(c, &sid, &path, r["branch"].as_str());
+            Sweep::OffBranch => {
+                r["needs_human"] = json!(true);
+                Some("session gone and its commits are not on the session branch".to_string())
             }
-            r["why"] = json!("session gone but branch unlanded");
+            Sweep::Unlanded => {
+                // A session that died between its commit and the next Stop never submitted.
+                if submit_unlanded && !dry_run {
+                    r["submitted"] = submit_orphan(c, &sid, &path, r["branch"].as_str());
+                }
+                Some("session gone but branch unlanded".to_string())
+            }
+        };
+        if let Some(w) = why {
+            r["why"] = json!(w);
             kept.push(r);
             continue;
         }
