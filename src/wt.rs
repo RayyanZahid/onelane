@@ -107,6 +107,15 @@ pub fn make_dir_link(src: &str, dst: &str) -> Res<()> {
     link_dir(src, dst)
 }
 
+/// On Windows a delete follows a junction into its target, so look again for one made since the links
+/// were listed. Elsewhere a delete never follows a link.
+fn no_new_links(path: &str) -> Res<()> {
+    if cfg!(windows) && !find_dir_links(path).is_empty() {
+        return Err("a link appeared under the worktree; not deleting".to_string());
+    }
+    Ok(())
+}
+
 fn walk_node_modules(c: &Cfg, dir: &str, rel: &str, depth: usize, sparse: bool, out: &mut Vec<String>) {
     let rd = match std::fs::read_dir(dir) {
         Ok(x) => x,
@@ -147,6 +156,8 @@ pub struct Reg {
     pub branch: Option<String>,
     /// The commit the worktree is on, on a branch or not.
     pub head: Option<String>,
+    /// By `git worktree lock`.
+    pub locked: bool,
 }
 
 pub fn meta_dir(c: &Cfg) -> String {
@@ -161,6 +172,66 @@ pub fn admin_lock(c: &Cfg) -> Res<Lock> {
         .ok_or_else(|| "another onelane process held the worktree lock for 2 minutes".to_string())
 }
 
+/// A worktree's own folder under `.git/worktrees`. None for the main checkout.
+fn admin_dir(path: &str) -> Option<String> {
+    let text = std::fs::read_to_string(pj(path, ".git")).ok()?;
+    let dir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim().to_string();
+    Some(if Path::new(&dir).is_absolute() { dir } else { pj(path, &dir) })
+}
+
+/// The worktree's HEAD.lock, which git takes to move HEAD. While onelane holds it, a commit or a
+/// checkout there fails with an error instead of being deleted a moment later.
+struct HeadLock {
+    path: String,
+    text: String,
+}
+
+impl HeadLock {
+    /// None when git holds it. The caller has the admin lock, so two removals never clear at once.
+    fn take(dir: &str) -> Option<HeadLock> {
+        let path = pj(dir, "HEAD.lock");
+        let text = format!("onelane {} {}\n", std::process::id(), now_ns());
+        // Linked into place with its text in it, so a lock left by a crash always says whose it is.
+        let tmp = pj(dir, &format!("onelane-head.{}", std::process::id()));
+        std::fs::write(&tmp, &text).ok()?;
+        if stale(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let taken = std::fs::hard_link(&tmp, &path).is_ok();
+        let _ = std::fs::remove_file(&tmp);
+        Some(HeadLock { path, text }).filter(|_| taken)
+    }
+}
+
+impl Drop for HeadLock {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).map_or(false, |t| t == self.text) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Was this HEAD.lock left by an onelane that is gone?
+fn stale(path: &str) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let owner = text.strip_prefix("onelane ").and_then(|r| r.split_whitespace().next()).and_then(|p| p.parse::<u32>().ok());
+    rules::may_clear_lock(owner.is_some(), owner.map_or(true, pid_alive))
+}
+
+/// A removal that was killed leaves its HEAD.lock, and then nobody can commit in the worktree.
+pub fn clear_stale_lock(c: &Cfg, path: &str) {
+    let lock = match admin_dir(path) {
+        Some(d) => pj(&d, "HEAD.lock"),
+        None => return,
+    };
+    if stale(&lock) {
+        let admin = admin_lock(c);
+        if admin.is_ok() && stale(&lock) {
+            let _ = std::fs::remove_file(&lock);
+        }
+    }
+}
+
 /// Registered worktrees, keyed by `ckey(path)`, from `git worktree list --porcelain`.
 pub fn registered(repo: &str) -> Res<HashMap<String, Reg>> {
     let text = git_must(repo, &["worktree", "list", "--porcelain"])?;
@@ -169,12 +240,16 @@ pub fn registered(repo: &str) -> Res<HashMap<String, Reg>> {
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             let k = ckey(p);
-            out.insert(k.clone(), Reg { path: norm(p), branch: None, head: None });
+            out.insert(k.clone(), Reg { path: norm(p), branch: None, head: None, locked: false });
             cur = Some(k);
         } else if let Some(h) = line.strip_prefix("HEAD ") {
             if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
                 // An unborn branch shows as zeros: there is no commit to lose.
                 r.head = Some(h.trim().to_string()).filter(|x| x.bytes().any(|b| b != b'0'));
+            }
+        } else if line == "locked" || line.starts_with("locked ") {
+            if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
+                r.locked = true;
             }
         } else if let Some(b) = line.strip_prefix("branch ") {
             if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
@@ -226,6 +301,7 @@ pub fn set_identity(c: &Cfg, path: &str, sid: &str) -> Res<()> {
 
 /// Note that a session opened the registered worktree at `path`.
 fn reuse(c: &Cfg, sid: &str, path: &str, info: &Reg, pid: Option<u32>, claude_sid: Option<&str>, t0: f64) -> Res<Value> {
+    clear_stale_lock(c, path);
     let mpath = pj(&meta_dir(c), &format!("{sid}.json"));
     let mut meta = read_json(&mpath).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
     let b = info.branch.clone().unwrap_or_else(|| format!("s/{sid}"));
@@ -475,13 +551,27 @@ pub fn landed_commit(c: &Cfg, commit: &str) -> Answer {
         return Answer::Unknown;
     }
     let id = id.text();
-    let ancestor = on_trunk(c, &id);
-    let recorded = match std::fs::read_to_string(landed_record(c, &id)) {
-        // The lander writes the line before it moves trunk, so a line alone proves nothing.
-        Ok(t) if t.lines().any(|l| !l.trim().is_empty() && on_trunk(c, l.trim()) == Answer::Yes) => Answer::Yes,
-        _ => Answer::No,
+    rules::landed(on_trunk(c, &id), recorded(c, &id))
+}
+
+/// Does trunk hold a commit that the lander wrote down for `id`, a full commit id?
+pub fn recorded(c: &Cfg, id: &str) -> Answer {
+    let text = match std::fs::read_to_string(landed_record(c, id)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::No,
+        Err(_) => return Answer::Unknown,
     };
-    rules::landed(ancestor, recorded)
+    let mut answer = Answer::No;
+    // The lander writes a line before it moves trunk, so a line alone proves nothing.
+    for l in text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        match on_trunk(c, l) {
+            Answer::Yes => return Answer::Yes,
+            // git drops a candidate that never landed, and then exits 1 here. Trunk can't hold it.
+            Answer::Unknown if git_in(&c.main, &["cat-file", "-e", l]).code != 1 => answer = Answer::Unknown,
+            _ => {}
+        }
+    }
+    answer
 }
 
 fn branch_exists(c: &Cfg, branch: &str) -> bool {
@@ -490,8 +580,11 @@ fn branch_exists(c: &Cfg, branch: &str) -> bool {
 }
 
 /// Everything the rules need to know about one worktree.
-pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
+pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str, locked: bool) -> Facts {
     let exists = Path::new(path).is_dir();
+    let head_landed = head.map_or(Answer::Unknown, |h| landed_commit(c, h));
+    let branch = if branch_exists(c, branch) { Some(landed_commit(c, &format!("refs/heads/{branch}"))) } else { None };
+    // Last, because an edit made after this is not seen.
     let mut clean = Answer::Unknown;
     if exists {
         let p = git_in(path, &["status", "--porcelain", "--ignore-submodules"]);
@@ -500,17 +593,22 @@ pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
         }
     }
     Facts {
+        locked,
         exists,
         clean,
         head_known: head.is_some(),
-        head: head.map_or(Answer::Unknown, |h| landed_commit(c, h)),
-        branch: if branch_exists(c, branch) { Some(landed_commit(c, &format!("refs/heads/{branch}"))) } else { None },
+        head: head_landed,
+        branch,
     }
 }
 
 fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
     let at = head_chars(head.unwrap_or("unknown"), 8);
     match k {
+        Keep::Locked => "locked: `git worktree lock` asks for this worktree to be kept (`git worktree unlock` it first)".to_string(),
+        Keep::InUse => "in use: a process is running in the worktree (end it, or --force)".to_string(),
+        Keep::UseUnknown => "in use: could not tell whether a process is running in the worktree (--force removes it)".to_string(),
+        Keep::HeadHeld => "busy: git holds HEAD.lock in this worktree (try again, or delete that file if no git command is running)".to_string(),
         Keep::Dirty => "dirty: uncommitted changes in the worktree (commit and submit, or --force)".to_string(),
         Keep::StatusUnreadable => "status unreadable: git status failed, so the worktree may hold uncommitted work (fix it, or --force)".to_string(),
         Keep::BranchUnlanded => format!("unlanded: {branch} is not contained in {} (submit it, or --force)", c.trunk),
@@ -520,16 +618,29 @@ fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
     }
 }
 
-/// Registered worktrees whose folder is inside `path`, deepest first: (path, commit, branch).
-fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>, Option<String>)> {
+/// Registered worktrees whose folder is inside `path`, deepest first: (path, commit, branch, locked).
+fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>, Option<String>, bool)> {
     let sep = if cfg!(windows) { "\\" } else { "/" };
     let under = format!("{}{sep}", ckey(path));
-    let mut v: Vec<_> = reg.iter().filter(|(k, _)| k.starts_with(&under)).map(|(_, r)| (r.path.clone(), r.head.clone(), r.branch.clone())).collect();
+    let mut v: Vec<_> = reg.iter().filter(|(k, _)| k.starts_with(&under)).map(|(_, r)| (r.path.clone(), r.head.clone(), r.branch.clone(), r.locked)).collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.0.len()));
     v
 }
 
 // ------------------------------------------------------------------ remove
+
+/// Stop commits in the worktree, then look at it one last time. The caller holds the admin lock, and
+/// deletes at once when there is no reason to keep it. Commits stay blocked while the result lives.
+fn last_look(c: &Cfg, path: &str, branch: &str, in_use: Answer, force: bool) -> Res<(Option<HeadLock>, Option<String>, String, Option<Keep>)> {
+    let lock = admin_dir(path).and_then(|d| HeadLock::take(&d));
+    let info = registered(&c.main)?.remove(&ckey(path));
+    let locked = info.as_ref().map_or(false, |i| i.locked);
+    let head = info.as_ref().and_then(|i| i.head.clone());
+    let branch = info.and_then(|i| i.branch).unwrap_or(branch.to_string());
+    let f = facts(c, path, head.as_deref(), &branch, locked);
+    let held = lock.is_some() || !f.exists; // nobody commits in a folder that is gone
+    Ok((lock, head, branch, rules::last_word(f, in_use, held, force)))
+}
 
 pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, force_branch: bool) -> Res<Value> {
     let t0 = now();
@@ -556,33 +667,42 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         .or_else(|| meta["branch"].as_str().map(|b| b.to_string()))
         .unwrap_or_else(|| format!("s/{sid}"));
     let head = info.and_then(|i| i.head.clone());
-    if !force {
-        if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
-            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
-        }
+    let locked = info.map_or(false, |i| i.locked);
+    let used = || if force { Answer::No } else { in_use(&path) };
+    if let Some(k) = rules::removal(facts(c, &path, head.as_deref(), &branch, locked), used(), force) {
+        return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
     }
 
     // Claude Code can put a subagent's worktree inside this one, at .claude/worktrees/<name>. Deleting
     // the folder deletes it too, so each one must pass the same test, and goes first.
     let inner = nested(&reg, &path);
-    for (ipath, ihead, ibranch) in &inner {
-        let f = facts(c, ipath, ihead.as_deref(), ibranch.as_deref().unwrap_or(""));
-        if let Some(k) = rules::keep_reason(f).filter(|_| !force) {
+    for (ipath, ihead, ibranch, ilocked) in &inner {
+        let f = facts(c, ipath, ihead.as_deref(), ibranch.as_deref().unwrap_or(""), *ilocked);
+        if let Some(k) = rules::removal(f, Answer::No, force) { // `used` looked in here too
             let why = keep_text(c, k, ibranch.as_deref().unwrap_or("its branch"), ihead.as_deref());
             return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("nested worktree {ipath}: {why}")}));
         }
     }
     let mut nested_removed: Vec<String> = Vec::new();
-    for (ipath, ihead, ibranch) in &inner {
-        if let Some(h) = ihead {
+    for (ipath, _, ibranch, _) in &inner {
+        let links = find_dir_links(ipath);
+        let admin = admin_lock(c)?;
+        let (_held, ihead, b, keep) = last_look(c, ipath, ibranch.as_deref().unwrap_or(""), Answer::No, force)?;
+        if let Some(k) = keep {
+            let why = keep_text(c, k, &b, ihead.as_deref());
+            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("nested worktree {ipath}: {why}")}));
+        }
+        if let Some(h) = &ihead {
             if rules::needs_rescue(true, landed_commit(c, h)) {
                 git_must(&c.main, &["update-ref", &format!("refs/rescue/{sid}-{}", head_chars(h, 8)), h])?;
             }
         }
-        for link in find_dir_links(ipath) {
+        for link in links {
             unlink_dir_link(&link)?;
         }
+        no_new_links(ipath)?;
         git_must(&c.main, &["worktree", "remove", "--force", ipath])?;
+        drop(admin);
         if let Some(b) = ibranch {
             if rules::may_delete_branch(landed_commit(c, &format!("refs/heads/{b}")), false) {
                 let _ = git_in(&c.main, &["branch", "-D", b]);
@@ -609,15 +729,16 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     }
 
     // The copy above can take a while. Look again, so an edit or a commit made meanwhile is seen.
-    let now_info = registered(&c.main)?.remove(&ckey(&path));
-    let head = now_info.as_ref().and_then(|i| i.head.clone());
-    let branch = now_info.and_then(|i| i.branch).unwrap_or(branch);
+    // Everything slow comes before that look, so an edit has little time to slip in after it.
+    let links = if is_dir { find_dir_links(&path) } else { Vec::new() };
     let mut rescued: Option<String> = None;
-    if !force {
-        if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
-            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
-        }
-    } else if let Some(h) = &head {
+    let busy = used();
+    let admin = admin_lock(c)?;
+    let (held, head, branch, keep) = last_look(c, &path, &branch, busy, force)?;
+    if let Some(k) = keep {
+        return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
+    }
+    if let Some(h) = &head {
         if rules::needs_rescue(true, landed_commit(c, h)) {
             let r = format!("refs/rescue/{sid}-{}", head_chars(h, 8));
             git_must(&c.main, &["update-ref", &r, h])?;
@@ -626,14 +747,12 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     }
 
     let mut unlinked: Vec<String> = Vec::new();
-    if is_dir {
-        for link in find_dir_links(&path) {
-            unlink_dir_link(&link)?;
-            let rel = Path::new(&link).strip_prefix(&path).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(link.clone());
-            unlinked.push(rel);
-        }
+    for link in links {
+        unlink_dir_link(&link)?;
+        let rel = Path::new(&link).strip_prefix(&path).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(link.clone());
+        unlinked.push(rel);
     }
-    let admin = admin_lock(c)?;
+    no_new_links(&path)?;
     if info.is_some() {
         let p = git_in(&c.main, &["worktree", "remove", "--force", &path]);
         if !p.ok() && Path::new(&path).is_dir() {
@@ -648,6 +767,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     }
     let _ = git_in(&c.main, &["worktree", "prune"]);
     free_port(c, &sid);
+    drop(held);
     drop(admin);
 
     let mut branch_deleted = false;
@@ -712,13 +832,15 @@ fn last_activity(path: &str) -> Option<f64> {
     stamps.into_iter().fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))))
 }
 
-fn row(c: &Cfg, path: &str, branch: Option<&str>, head: Option<&str>, meta: Option<&Value>, is_registered: bool) -> (Value, Facts) {
+fn row(c: &Cfg, path: &str, info: Option<&Reg>, meta: Option<&Value>) -> (Value, Facts) {
     let empty = json!({});
     let meta = meta.unwrap_or(&empty);
     let path = norm(path);
     let sid = meta["sid"].as_str().map(|x| x.to_string()).unwrap_or_else(|| basename(&path));
     let own = meta["branch"].as_str().map(|b| b.to_string()).unwrap_or_else(|| format!("s/{sid}"));
-    let f = facts(c, &path, head, branch.unwrap_or(&own));
+    let branch = info.map_or(meta["branch"].as_str(), |i| i.branch.as_deref());
+    let head = info.and_then(|i| i.head.as_deref());
+    let f = facts(c, &path, head, branch.unwrap_or(&own), info.map_or(false, |i| i.locked));
     let yes_no = |a: Answer| match a {
         Answer::Yes => json!(true),
         Answer::No => json!(false),
@@ -748,8 +870,8 @@ fn row(c: &Cfg, path: &str, branch: Option<&str>, head: Option<&str>, meta: Opti
     }
     let v = json!({
         "sid": sid, "path": path, "branch": branch, "pid": pid, "alive": alive, "last_activity": last,
-        "created": meta["created"], "last_open": meta["last_open"], "registered": is_registered,
-        "exists": f.exists, "dirty": dirty, "landed": yes_no(both), "head": head,
+        "created": meta["created"], "last_open": meta["last_open"], "registered": info.is_some(),
+        "locked": f.locked, "exists": f.exists, "dirty": dirty, "landed": yes_no(both), "head": head,
     });
     (v, f)
 }
@@ -786,14 +908,14 @@ fn rows(c: &Cfg) -> Res<Vec<(Value, Facts)>> {
         if m.is_none() && !k.starts_with(&root_k) {
             continue; // not a session worktree (a subagent's isolated checkout, say): leave it alone
         }
-        rows.push(row(c, &info.path, info.branch.as_deref(), info.head.as_deref(), m.as_ref(), true));
+        rows.push(row(c, &info.path, Some(info), m.as_ref()));
     }
     let mut left: Vec<(String, Value)> = metas.into_iter().collect();
     left.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, m) in left {
         // metadata with no registered worktree: a crashed create, or a manual delete
         let p = m["path"].as_str().unwrap_or("").to_string();
-        rows.push(row(c, &p, m["branch"].as_str(), None, Some(&m), false));
+        rows.push(row(c, &p, None, Some(&m)));
     }
     Ok(rows)
 }
@@ -924,6 +1046,7 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
             Sweep::Spare => Some("the spare worktree, kept ready for the next session".to_string()),
             Sweep::Live => Some("session alive".to_string()),
             Sweep::Recent => Some(format!("no pid; idle < {idle_hours}h")),
+            Sweep::Locked => Some("locked with `git worktree lock`".to_string()),
             Sweep::Dirty => {
                 // Uncommitted edits are never discarded, and they are not left unseen either.
                 if r["last_activity"].as_f64().map_or(true, |l| t - l > 24.0 * 3600.0) {

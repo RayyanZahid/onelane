@@ -38,6 +38,8 @@ pub fn landed(ancestor: Answer, recorded: Answer) -> (r: Answer)
 /// What is known about one worktree.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
+    /// Somebody asked git to keep it, with `git worktree lock`.
+    pub locked: bool,
     /// The folder is on disk.
     pub exists: bool,
     /// `git status` lists nothing.
@@ -52,6 +54,7 @@ pub struct Facts {
 
 /// Deleting this worktree and its branch loses nothing.
 pub open spec fn nothing_to_lose(f: Facts) -> bool {
+    &&& !f.locked
     &&& f.exists ==> f.clean is Yes && f.head_known
     &&& f.head_known ==> f.head is Yes
     &&& f.branch matches Some(b) ==> b is Yes
@@ -60,6 +63,11 @@ pub open spec fn nothing_to_lose(f: Facts) -> bool {
 /// Why a worktree stays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Keep {
+    Locked,
+    InUse,
+    UseUnknown,
+    /// Another git command is moving its HEAD, or just died doing so.
+    HeadHeld,
     Dirty,
     StatusUnreadable,
     BranchUnlanded,
@@ -76,6 +84,9 @@ pub fn keep_reason(f: Facts) -> (r: Option<Keep>)
         r == Some(Keep::Dirty) ==> f.exists && f.clean is No,
         r == Some(Keep::BranchUnlanded) ==> f.branch == Some(Answer::No),
 {
+    if f.locked {
+        return Some(Keep::Locked);
+    }
     if f.exists {
         match f.clean {
             Answer::No => return Some(Keep::Dirty),
@@ -99,6 +110,53 @@ pub fn keep_reason(f: Facts) -> (r: Option<Keep>)
     } else {
         None
     }
+}
+
+/// May a worktree go, as far as can be seen? `in_use`: a process is working in it. Force gives up the
+/// work in it, but a lock holds until a person takes it off.
+pub fn removal(f: Facts, in_use: Answer, forced: bool) -> (r: Option<Keep>)
+    ensures
+        r is None <==> !f.locked && (forced || (nothing_to_lose(f) && in_use is No)),
+{
+    if f.locked {
+        return Some(Keep::Locked);
+    }
+    if forced {
+        return None;
+    }
+    match keep_reason(f) {
+        Some(k) => Some(k),
+        None => match in_use {
+            Answer::No => None,
+            Answer::Yes => Some(Keep::InUse),
+            Answer::Unknown => Some(Keep::UseUnknown),
+        },
+    }
+}
+
+/// The last word before a folder is deleted. `held`: this process holds the worktree's HEAD.lock and
+/// took it before it looked at the facts, so no commit can be made in there any more.
+pub fn last_word(f: Facts, in_use: Answer, held: bool, forced: bool) -> (r: Option<Keep>)
+    ensures
+        r is None <==> !f.locked && (forced || (nothing_to_lose(f) && in_use is No && held)),
+{
+    match removal(f, in_use, forced) {
+        Some(k) => Some(k),
+        None => if held || forced {
+            None
+        } else {
+            Some(Keep::HeadHeld)
+        },
+    }
+}
+
+/// A HEAD.lock may be cleared only when onelane wrote it and the process that did is gone. Any other
+/// one belongs to git.
+pub fn may_clear_lock(ours: bool, owner_alive: bool) -> (r: bool)
+    ensures
+        r <==> (ours && !owner_alive),
+{
+    ours && !owner_alive
 }
 
 /// A forced removal deletes the folder whatever it holds. A commit that is not proven landed gets
@@ -133,6 +191,8 @@ pub enum Sweep {
     Live,
     /// No process is recorded and it was used recently.
     Recent,
+    /// Somebody locked it with git.
+    Locked,
     Dirty,
     Unreadable,
     /// The branch holds commits trunk lacks: the lander gets them.
@@ -162,6 +222,7 @@ pub fn sweep(spare: bool, alive: Option<bool>, recent: bool, f: Facts) -> (r: Sw
     }
     match keep_reason(f) {
         None => Sweep::Remove,
+        Some(Keep::Locked) => Sweep::Locked,
         Some(Keep::Dirty) => Sweep::Dirty,
         Some(Keep::StatusUnreadable) => Sweep::Unreadable,
         Some(Keep::BranchUnlanded) => Sweep::Unlanded,
@@ -232,6 +293,96 @@ pub fn stop(clean: Answer, blocked_already: bool, head: Answer, handled: bool) -
             } else {
                 Stop::Submit
             },
+        },
+    }
+}
+
+/// Where the replay of a session's commits starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum From {
+    /// After this commit, counted from the newest.
+    After(usize),
+    /// At the point where the session branched from trunk: none of its commits has landed.
+    Branch,
+    /// It is not clear whether a commit has landed. Replaying one that has would undo what was done
+    /// to it on trunk since, such as a revert.
+    Unclear,
+}
+
+/// `landed`: for each commit trunk lacks, newest first, whether it is proven landed under another id.
+pub fn replay_from(landed: &Vec<Answer>) -> (r: From)
+    ensures
+        r matches From::After(i) ==> i < landed.len() && landed[i as int] is Yes
+            && forall|j: int| 0 <= j < i ==> landed[j] is No,
+        r is Branch <==> forall|j: int| 0 <= j < landed.len() ==> landed[j] is No,
+{
+    let mut i: usize = 0;
+    while i < landed.len()
+        invariant
+            i <= landed.len(),
+            forall|j: int| 0 <= j < i ==> landed[j] is No,
+        decreases landed.len() - i,
+    {
+        match landed[i] {
+            Answer::Yes => return From::After(i),
+            Answer::Unknown => return From::Unclear,
+            Answer::No => {},
+        }
+        i += 1;
+    }
+    From::Branch
+}
+
+/// What the lander does with an entry, once it knows what the entry would add to trunk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Turn {
+    Go,
+    /// A newer submission of the same session has landed. Landing this one now would bring back what
+    /// the session has changed or taken out since.
+    Overtaken,
+    Unclear,
+}
+
+/// `newer_landed`: whether a newer submission of the same session has landed. `adds`: the entry would
+/// change trunk, or conflicts with it.
+pub fn turn(newer_landed: Answer, adds: bool) -> (r: Turn)
+    ensures
+        r is Go <==> (!adds || newer_landed is No),
+        r is Overtaken <==> (adds && newer_landed is Yes),
+{
+    if !adds {
+        return Turn::Go;
+    }
+    match newer_landed {
+        Answer::No => Turn::Go,
+        Answer::Yes => Turn::Overtaken,
+        Answer::Unknown => Turn::Unclear,
+    }
+}
+
+/// The settings file, which names the gates a land must pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settings {
+    /// There is no file, so the defaults hold.
+    Absent,
+    Good,
+    /// It exists and can't be used. Nothing lands, because its gates are not known.
+    Broken,
+}
+
+/// `exists`: whether the file is there. `sound`: it was read, and its landing settings have the right types.
+pub fn settings(exists: Answer, sound: bool) -> (r: Settings)
+    ensures
+        r is Absent <==> exists is No,
+        r is Good <==> (exists is Yes && sound),
+{
+    match exists {
+        Answer::No => Settings::Absent,
+        Answer::Unknown => Settings::Broken,
+        Answer::Yes => if sound {
+            Settings::Good
+        } else {
+            Settings::Broken
         },
     }
 }
