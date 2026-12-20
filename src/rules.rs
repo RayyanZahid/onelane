@@ -66,6 +66,8 @@ pub enum Keep {
     Locked,
     InUse,
     UseUnknown,
+    /// Another git command is moving its HEAD, or just died doing so.
+    HeadHeld,
     Dirty,
     StatusUnreadable,
     BranchUnlanded,
@@ -110,7 +112,7 @@ pub fn keep_reason(f: Facts) -> (r: Option<Keep>)
     }
 }
 
-/// The last word before a folder is deleted. `in_use`: a process is working in it. Force gives up the
+/// May a worktree go, as far as can be seen? `in_use`: a process is working in it. Force gives up the
 /// work in it, but a lock holds until a person takes it off.
 pub fn removal(f: Facts, in_use: Answer, forced: bool) -> (r: Option<Keep>)
     ensures
@@ -130,6 +132,31 @@ pub fn removal(f: Facts, in_use: Answer, forced: bool) -> (r: Option<Keep>)
             Answer::Unknown => Some(Keep::UseUnknown),
         },
     }
+}
+
+/// The last word before a folder is deleted. `held`: this process holds the worktree's HEAD.lock and
+/// took it before it looked at the facts, so no commit can be made in there any more.
+pub fn last_word(f: Facts, in_use: Answer, held: bool, forced: bool) -> (r: Option<Keep>)
+    ensures
+        r is None <==> !f.locked && (forced || (nothing_to_lose(f) && in_use is No && held)),
+{
+    match removal(f, in_use, forced) {
+        Some(k) => Some(k),
+        None => if held || forced {
+            None
+        } else {
+            Some(Keep::HeadHeld)
+        },
+    }
+}
+
+/// A HEAD.lock may be cleared only when onelane wrote it and the process that did is gone. Any other
+/// one belongs to git.
+pub fn may_clear_lock(ours: bool, owner_alive: bool) -> (r: bool)
+    ensures
+        r <==> (ours && !owner_alive),
+{
+    ours && !owner_alive
 }
 
 /// A forced removal deletes the folder whatever it holds. A commit that is not proven landed gets
