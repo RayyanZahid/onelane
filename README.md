@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.6.2`.
+Check the install with `onelane version`. It prints `onelane 0.7.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -309,7 +309,13 @@ The sequence check is for numbered files such as database migrations. Two sessio
 
 A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, gives it the same links and copies a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
 
-Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
+A gate given with one submission, by `--gate-cmd` or `ONELANE_GATE_CMD`, is stored with it and runs whichever process lands it.
+
+A gate command is done when it exits. A process it leaves running in the background doesn't hold up the queue. On Windows such a process can keep the folder in use, and then the next land uses `<root>.gate2`.
+
+Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_CHANGED_FILES_PATH`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
+
+`ONELANE_CHANGED_FILES` holds one path per line. An environment variable has a size limit, so above 30,000 characters it holds a sentence that points to the file instead. The file at `ONELANE_CHANGED_FILES_PATH` always holds the full list.
 
 Before version 0.4, gate commands ran in the main checkout, which still holds the old trunk. A test gate there tested code that had already passed, so a change that broke the tests could land. If you wrote gate commands for 0.3 that check out `$ONELANE_CANDIDATE` themselves, they still work. Set `"gate_on_candidate": false` only if a command must run in the main checkout.
 
@@ -348,6 +354,7 @@ onelane works with no settings. To change a default, add `.onelane.json` to the 
 | `gate_cmds` | none | shell commands that must pass before a land |
 | `gate_on_candidate` | true | run gate commands in a checkout of the candidate (false runs them in the main checkout) |
 | `secret_scan` | true | run the credential check |
+| `node_modules_skip` | none | names of folders not searched for `node_modules` |
 | `extra_lock` | none | a lock file another program holds while it moves trunk; a relative path is inside the main checkout |
 | `session_email` | your address with `+{sid}` added | the author address of a session's commits; it must contain `{sid}` |
 | `session_name` | `<your name> (claude {sid})` | the author name of a session's commits |
@@ -416,6 +423,8 @@ onelane lander resume
 
 `onelane wt sweep --submit-unlanded` also lands the committed work of a session that crashed. A crashed session never runs its Stop or SessionEnd hook, so nothing else picks that work up. Run the sweep from a scheduler every hour: Task Scheduler on Windows, cron on Linux, launchd on macOS. Run it from the main checkout. A session counts as gone once it has written nothing for 6 hours, so the sweep never touches a live session.
 
+The deletion of a worktree can be interrupted, for example when the computer shuts down. That can leave an empty index and a folder with most files missing, and git then reports every file as changed. The sweep removes such a worktree when its session is gone, its commits have landed, and nothing locks or uses it. It first compares every file with the worktree's commit. A file may be missing, or have zero bytes where the commit has content. Any other difference keeps the worktree, and so does a new file that git doesn't ignore. `onelane wt remove` still refuses such a worktree without `--force`.
+
 ## What onelane protects
 
 Removing a worktree is the risky step, so onelane is careful there.
@@ -428,7 +437,7 @@ A commit counts as landed only when trunk holds it, or when the lander recorded 
 
 It unlinks every junction and symlink before it deletes anything. On Windows, `git worktree remove` follows a junction and empties the folder it points at. That would wipe your shared `.venv` or `node_modules`.
 
-It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
+It copies gitignored files a session wrote into `<root>/../_kept/<repo>/<session>/` before removal, including the ones in a subagent's worktree inside the session's. Git calls a tree clean even when it holds ignored output, so those files would vanish otherwise. Folders anyone can rebuild are skipped, and so is anything that looks like a credential. Kept folders are pruned after 30 days. Set `ONELANE_NO_KEEP=1` to turn this off.
 
 The lander never pushes. You push trunk yourself when you choose to.
 
@@ -476,13 +485,16 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `worktrees/<session>.json` | what onelane knows about each worktree |
 | `ports.json` | which session holds which block of ports |
 | `spare.json`, `spare.lock` | the spare worktree, and the lock held while one is made |
+| `spare-take.lock` | held for a moment while a session takes the spare, so only one gets it |
+| `changed-files.txt` | the files of the last submission that reached a gate command |
 | `worktree.lock` | held while git adds or removes a worktree |
 | `timings.jsonl` | one line per finished submission |
 | `made.jsonl` | what each removed session committed and kept |
 | `hook.jsonl` | what the hooks did |
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
+| `merge.json` | there while the lander moves trunk, so the next lander waits for that merge if this one dies |
 
-## Limits in version 0.6
+## Limits in version 0.7
 
 A branch with a merge commit bounces unless trunk can fast-forward to it. Flatten it first, with the steps the bounce shows.
 
@@ -498,7 +510,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 43 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 60 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 

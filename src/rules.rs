@@ -182,6 +182,88 @@ pub fn may_delete_branch(branch: Answer, forced: bool) -> (r: bool)
     }
 }
 
+/// One way a worktree's files differ from its HEAD.
+#[derive(Clone, Copy, Debug)]
+pub enum Diff {
+    /// HEAD has the file and the disk does not.
+    Missing,
+    /// The file is on disk with other content. `size` is None when it is no plain file or can't be read.
+    Changed { size: Option<u64>, empty_in_head: bool },
+    /// A new file, or anything else.
+    Other,
+}
+
+/// What an interrupted deletion leaves behind. HEAD still has the whole file.
+pub open spec fn damage(d: Diff) -> bool {
+    match d {
+        Diff::Missing => true,
+        Diff::Changed { size, empty_in_head } => size == Some(0u64) && !empty_in_head,
+        Diff::Other => false,
+    }
+}
+
+fn is_damage(d: Diff) -> (r: bool)
+    ensures
+        r <==> damage(d),
+{
+    match d {
+        Diff::Missing => true,
+        Diff::Changed { size, empty_in_head } => match size {
+            Some(n) => n == 0 && !empty_in_head,
+            None => false,
+        },
+        Diff::Other => false,
+    }
+}
+
+/// Was this worktree's deletion started and never finished? `compared`: git compared every file with
+/// HEAD, and `diffs` is all it found.
+pub fn half_deleted(index_empty: Answer, compared: bool, diffs: &Vec<Diff>) -> (r: bool)
+    ensures
+        r <==> (index_empty is Yes && compared && forall|i: int| 0 <= i < diffs.len() ==> damage(#[trigger] diffs[i])),
+{
+    match index_empty {
+        Answer::Yes => {},
+        _ => return false,
+    }
+    if !compared {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < diffs.len()
+        invariant
+            i <= diffs.len(),
+            forall|j: int| 0 <= j < i ==> damage(#[trigger] diffs[j]),
+        decreases diffs.len() - i,
+    {
+        if !is_damage(diffs[i]) {
+            assert(!damage(diffs[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The facts the sweep goes by. In a half-deleted worktree the uncommitted changes are the deletion's
+/// own, so they are no work to lose. Every other reason to keep it still holds.
+pub fn sweep_facts(f: Facts, half: bool) -> (r: Facts)
+    ensures
+        r.clean is Yes <==> (f.clean is Yes || (f.clean is No && half)),
+        r.clean is No ==> f.clean is No,
+        r.locked == f.locked && r.exists == f.exists && r.head_known == f.head_known && r.head == f.head && r.branch == f.branch,
+{
+    let clean = match f.clean {
+        Answer::No => if half {
+            Answer::Yes
+        } else {
+            Answer::No
+        },
+        seen => seen,
+    };
+    Facts { clean, ..f }
+}
+
 /// What the sweep does with one worktree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sweep {
@@ -428,6 +510,60 @@ pub fn may_retry(tries_so_far: u64, max_tries: u64) -> (r: bool)
     tries_so_far < max_tries && max_tries - tries_so_far > 1
 }
 
+/// May a submission be bounced because its commit is gone? A git command that failed says nothing.
+pub fn may_say_gone(exists: Answer) -> (r: bool)
+    ensures
+        r <==> exists is No,
+{
+    match exists {
+        Answer::No => true,
+        _ => false,
+    }
+}
+
+/// May an entry end as bounced? Never when trunk holds its commit, and only once the notice for its
+/// session is written, because a bounced entry is not looked at again.
+pub fn may_bounce(on_trunk: Answer, told: bool) -> (r: bool)
+    ensures
+        r <==> (told && !(on_trunk is Yes)),
+{
+    match on_trunk {
+        Answer::Yes => false,
+        _ => told,
+    }
+}
+
+/// May the wip ref of a landed entry go? Until the entry is saved as landed it will be tried again,
+/// and needs its commit.
+pub fn may_drop_wip(on_trunk: Answer, saved: bool) -> (r: bool)
+    ensures
+        r <==> (on_trunk is Yes && saved),
+{
+    match on_trunk {
+        Answer::Yes => saved,
+        _ => false,
+    }
+}
+
+/// Did the gate commands pass? `due`: how many the settings and the submissions ask for together.
+/// `passed`: how many ran and exited 0.
+pub fn gates_passed(due: usize, passed: usize) -> (r: bool)
+    ensures
+        r <==> passed >= due,
+{
+    passed >= due
+}
+
+/// May a lander move trunk, when the one before it left a mark that its `git merge` had started?
+/// `running`: that merge may still be writing the main checkout. `old`: the mark is so old that the
+/// process must be another one with the same number.
+pub fn may_merge(marked: bool, running: bool, old: bool) -> (r: bool)
+    ensures
+        r <==> (marked && running ==> old),
+{
+    !marked || !running || old
+}
+
 /// An entry may be recorded as landed, and its wip ref deleted, only when trunk holds its commit.
 pub fn may_record_landed(on_trunk: Answer) -> (r: bool)
     ensures
@@ -435,6 +571,18 @@ pub fn may_record_landed(on_trunk: Answer) -> (r: bool)
 {
     match on_trunk {
         Answer::Yes => true,
+        _ => false,
+    }
+}
+
+/// May a new submission take this `wip/` name? `taken`: the name holds another commit, and it can be
+/// the only name that commit has.
+pub fn may_take_ref(taken: Answer) -> (r: bool)
+    ensures
+        r <==> taken is No,
+{
+    match taken {
+        Answer::No => true,
         _ => false,
     }
 }

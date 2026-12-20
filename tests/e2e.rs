@@ -1481,6 +1481,71 @@ fn a_spare_is_taken_once_and_is_at_trunk() {
 }
 
 #[test]
+fn many_takers_at_once_never_share_a_spare() {
+    let e = setup("sparerace");
+    let sid = spare(&e, "fill")["made"].as_str().unwrap().to_string();
+    let state = e.main.join(".git").join("onelane");
+    let files = [state.join("spare.json"), state.join("worktrees").join(format!("{sid}.json"))];
+    let unused = files.each_ref().map(|f| std::fs::read(f).unwrap());
+    let mut wrong = Vec::new();
+    let rounds = 60;
+    for round in 0..rounds {
+        // Put the same spare back as it was, which is much quicker than making one each time.
+        for (f, text) in files.iter().zip(&unused) {
+            std::fs::write(f, text).unwrap();
+        }
+        let gate = std::sync::Barrier::new(8);
+        let got = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        let (_, out) = run(&e, &e.main, &["wt", "spare", "take"], &[], None);
+                        serde_json::from_str::<Value>(out.trim()).is_ok_and(|v| v["session"].is_string())
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).filter(|got| *got).count()
+        });
+        if got != 1 {
+            wrong.push((round, got));
+        }
+    }
+    assert!(wrong.is_empty(), "exactly one of 8 takers gets the spare; in {} of {rounds} rounds it was not so (round, takers that got it): {wrong:?}", wrong.len());
+}
+
+#[test]
+fn a_spare_changes_hands_only_under_its_lock() {
+    let e = setup("sparelock");
+    let state = e.main.join(".git").join("onelane");
+    let record = state.join("spare.json");
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(state.join("spare-take.lock")).unwrap();
+
+    lock.lock().unwrap();
+    std::thread::scope(|s| {
+        let fill = s.spawn(|| spare(&e, "fill"));
+        let t0 = Instant::now();
+        while !std::fs::read_dir(state.join("worktrees")).is_ok_and(|mut d| d.next().is_some()) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let early = record.exists();
+        lock.unlock().unwrap();
+        let made = fill.join().unwrap();
+        assert!(!early, "fill writes no record while a take is going on");
+        assert!(made["made"].is_string(), "{made}");
+    });
+    assert!(record.is_file());
+
+    lock.lock().unwrap();
+    let v = spare(&e, "take");
+    let left = record.is_file();
+    lock.unlock().unwrap();
+    assert!(v["session"].is_null() && left, "no lock, no spare: {v}");
+    assert_ready(&e, &spare(&e, "take"));
+}
+
+#[test]
 fn a_spare_that_holds_work_or_was_used_is_not_handed_out() {
     let e = setup("sparework");
     std::fs::write(e.main.join(".env"), "KEY=1\n").unwrap();
@@ -2045,10 +2110,8 @@ fn only_a_stale_lock_of_our_own_is_cleared() {
         assert_eq!(std::fs::read_to_string(&lock).unwrap(), other, "not ours to clear");
         assert!(path.join("a.txt").is_file());
     }
-    let mut gone = Command::new("git").arg("version").stdout(Stdio::null()).spawn().unwrap();
-    gone.wait().unwrap();
-    let left = format!("onelane {} 1\n", gone.id());
-    drop(gone); // Windows keeps the process known while a handle to it is open
+    // No system gives out a number this high. That of a process that just ended can be in use again.
+    let left = format!("onelane {} 1\n", 0x7fff_fff0);
 
     // The session it blocked can commit again after its next Stop.
     std::fs::write(&lock, &left).unwrap();
@@ -2066,12 +2129,18 @@ fn only_a_stale_lock_of_our_own_is_cleared() {
 /// A git that first runs `script` whenever onelane calls `git worktree remove`.
 #[cfg(unix)]
 fn git_that_first(e: &Env, script: &str) -> String {
+    git_that(e, &format!("case \"$*\" in *\"worktree remove\"*)\n{script};; esac"))
+}
+
+/// A git that runs `script` first. `$*` holds its arguments, and `$REAL` is the real git.
+#[cfg(unix)]
+fn git_that(e: &Env, script: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var("PATH").unwrap();
     let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
     let dir = e.dir.join("shim");
     std::fs::create_dir_all(&dir).unwrap();
-    let text = format!("#!/bin/sh\nREAL={}\ncase \"$*\" in *\"worktree remove\"*)\n{script};; esac\nexec $REAL \"$@\"\n", real.display());
+    let text = format!("#!/bin/sh\nREAL={}\n{script}\nexec $REAL \"$@\"\n", real.display());
     std::fs::write(dir.join("git"), text).unwrap();
     std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     format!("{}:{path}", dir.display())
@@ -2300,4 +2369,485 @@ fn a_rewrite_is_judged_by_branch() {
     git(&child, &["commit", "-q", "--amend", "-m", "without the file"]);
     let v = land("agent-a1", "worktree-agent-a1");
     assert_eq!(v["reason"], "rewritten", "{v}");
+}
+
+// ------------------------------------------------------------------ kept files, gates, false bounces, a stuck queue
+
+#[test]
+fn ignored_files_of_a_nested_worktree_are_kept() {
+    let name = "out/report.txt";
+    // The session's removal takes the subagent's worktree with it.
+    let e = setup("nestedkeep");
+    commit(&e.main, ".gitignore", ".venv\nout/\n.claude/\n", "ignore .claude");
+    let (sid, path) = session(&e, "fc000001");
+    let write = |at: &Path, text: &str| {
+        std::fs::create_dir_all(at.join("out")).unwrap();
+        std::fs::write(at.join(name), text).unwrap();
+    };
+    let child = claude_worktree(&path, "agent-a1");
+    write(&path, "the session's");
+    write(&child, "the subagent's");
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!child.exists());
+    assert_eq!(text(&e.kept.join(&sid), name), "the session's");
+    assert_eq!(text(&e.kept.join(&sid).join(".claude/worktrees/agent-a1"), name), "the subagent's");
+
+    // Claude Code removes the subagent's worktree first. What was kept must not go with the session's.
+    let (sid, path) = session(&e, "fc000002");
+    let child = claude_worktree(&path, "agent-a1");
+    write(&child, "the subagent's");
+    let input = serde_json::json!({"cwd": e.main.to_string_lossy(), "worktree_path": child.to_string_lossy()}).to_string();
+    let (code, out) = run(&e, &e.main, &["hook", "worktree-remove"], &[("ONELANE_KEPT", "")], Some(&input));
+    assert_eq!(code, 0, "{out}");
+    assert!(!child.exists());
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    let kept = e.dir.join("_kept").join("wt").join(&sid).join(".claude/worktrees/agent-a1");
+    assert_eq!(text(&kept, name), "the subagent's");
+}
+
+/// Queue the session's branch without landing it.
+fn queue(e: &Env, sid: &str, more: &[&str]) {
+    onelane(e, &["lander", "stop"]);
+    let branch = format!("s/{sid}");
+    let mut args = vec!["lander", "submit", "--session", sid, "--ref", &branch];
+    args.extend_from_slice(more);
+    let (_, v) = onelane(e, &args);
+    assert_eq!(v["state"], "queued", "{v}");
+    onelane(e, &["lander", "resume"]);
+}
+
+#[test]
+fn a_gate_given_with_a_submission_runs_in_any_lander() {
+    let e = setup("givengate");
+    let (s1, p1) = session(&e, "fc000003");
+    let (s2, p2) = session(&e, "fc000004");
+    commit(&p1, "b.txt", "b\n", "b");
+    commit(&p2, "c.txt", "c\n", "c");
+    queue(&e, &s1, &["--gate-cmd", "exit 3"]);
+    queue(&e, &s2, &[]);
+    // In one batch, where the gate of one must not be forgotten and must not stop the other.
+    onelane_ok(&e, &["lander", "run", "--once", "--batch", "2"]);
+    let (_, a) = onelane(&e, &["lander", "status", "--session", &s1]);
+    assert_eq!(a[0]["reason"], "gate_failed", "{a}");
+    assert!(a[0]["detail"].as_str().unwrap().contains("exit 3"), "{a}");
+    let (_, b) = onelane(&e, &["lander", "status", "--session", &s2]);
+    assert_eq!(b[0]["state"], "landed", "{b}");
+    assert!(!e.main.join("b.txt").exists() && e.main.join("c.txt").is_file());
+    // A gate that passes lets it land.
+    queue(&e, &s1, &["--gate-cmd", "exit 0"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert!(e.main.join("b.txt").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_land_that_git_reports_as_failed_is_not_bounced() {
+    let e = setup("lasttry");
+    let (sid, path) = session(&e, "fc000005");
+    commit(&path, "b.txt", "b\n", "b");
+    let env = git_that(&e, "case \"$*\" in *\"merge --ff-only\"*) $REAL \"$@\"; exit 1;; esac");
+    let branch = format!("s/{sid}");
+    let (code, out) = run(&e, &e.main, &["lander", "submit", "--session", &sid, "--ref", &branch, "--wait", "--max-tries", "1"], &[("PATH", &env)], None);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"state\":\"landed\"") && e.main.join("b.txt").is_file(), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn one_failed_git_command_does_not_say_the_commit_is_gone() {
+    let e = setup("hiccup");
+    let (sid, path) = session(&e, "fc000006");
+    commit(&path, "b.txt", "b\n", "b");
+    let (head, once) = (git(&path, &["rev-parse", "HEAD"]), e.dir.join("once"));
+    let fail = format!("[ -f {0} ] || {{ touch {0}; exit 128; }}", once.display());
+    let env = git_that(&e, &format!("case \"$*\" in *\"cat-file -e {head}\"*|*\"--verify -q {head}^\"*) {fail};; esac"));
+    let branch = format!("s/{sid}");
+    let (code, out) = run(&e, &e.main, &["lander", "submit", "--session", &sid, "--ref", &branch, "--wait", "--retry-base", "0.2"], &[("PATH", &env)], None);
+    assert!(once.exists(), "git failed once");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("\"state\":\"landed\""), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_landed_entry_that_could_not_be_saved_keeps_its_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = setup("unsaved");
+    let (sid, path) = session(&e, "fc000007");
+    commit(&path, "b.txt", "b\n", "b");
+    commit(&e.main, "other.txt", "x\n", "trunk moves, so the land is a replay");
+    queue(&e, &sid, &[]);
+    let dir = e.main.join(format!(".git/onelane/entries/{sid}"));
+    let allow = |mode: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    run(&e, &e.main, &["lander", "run", "--once"], &[], None);
+    allow(0o755);
+    assert!(e.main.join("b.txt").is_file(), "it landed");
+    let status = || onelane(&e, &["lander", "status", "--session", &sid]).1[0].clone();
+    assert_eq!(status()["state"], "queued", "and that could not be written down");
+    git(&e.main, &["rev-parse", "--verify", status()["ref"].as_str().unwrap()]);
+    // Even with the commit gone, the landed record says what happened.
+    git(&e.main, &["update-ref", "-d", &format!("refs/heads/{}", status()["ref"].as_str().unwrap())]);
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    git(&e.main, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&e.main, &["gc", "-q", "--prune=now"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert_eq!(status()["state"], "landed", "{}", status());
+}
+
+#[test]
+fn an_entry_does_not_end_as_bounced_before_its_session_can_be_told() {
+    let e = setup("untold");
+    let (sid, path) = session(&e, "fc000008");
+    commit(&path, "a.txt", "SESSION\ntwo\nthree\n", "mine");
+    commit(&e.main, "a.txt", "PERSON\ntwo\nthree\n", "theirs");
+    let in_the_way = e.main.join(".git/onelane/bounces");
+    std::fs::write(&in_the_way, "not a folder").unwrap();
+    let branch = format!("s/{sid}");
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "0.1"]);
+    assert_eq!((&v["state"], &v["reason"]), (&Value::from("queued"), &Value::from("conflict")), "{v}");
+    std::fs::remove_file(&in_the_way).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(v[0]["state"], "bounced", "{v}");
+    let (ps, ms) = hook_env(&e, &path);
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+    let (_, out) = run(&e, &path, &["hook", "prompt"], &env, Some(&serde_json::json!({"cwd": ps}).to_string()));
+    assert!(out.contains("LANDING BOUNCE"), "{out}");
+}
+
+fn sleeper(seconds: u32) -> std::process::Child {
+    Command::new(python()).args(["-c", &format!("import time; time.sleep({seconds})")]).spawn().unwrap()
+}
+
+#[test]
+fn a_dead_daemons_number_does_not_stop_the_queue() {
+    let e = setup("reusedpid");
+    let mut other = sleeper(60);
+    let daemon = serde_json::json!({"pid": other.id(), "started": 0});
+    std::fs::write(e.main.join(".git/onelane/daemon.json"), daemon.to_string()).unwrap();
+    let (sid, path) = session(&e, "fc000009");
+    commit(&path, "b.txt", "b\n", "b");
+    let (_, v) = submit(&e, &sid, &[]);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(v["state"], "landed", "{v}");
+}
+
+#[test]
+fn a_process_left_by_a_gate_does_not_hold_the_queue() {
+    let e = setup("gateleft");
+    let gate = if cfg!(windows) { "start /b ping -n 60 127.0.0.1 & exit 0" } else { "sleep 60 & exit 0" };
+    let t0 = Instant::now();
+    for (i, id) in ["fc00000a", "fc00000b"].into_iter().enumerate() {
+        let (sid, path) = session(&e, id);
+        commit(&path, &format!("f{i}.txt"), "x\n", "work");
+        let (_, v) = submit(&e, &sid, &["--gate-cmd", gate]);
+        assert_eq!(v["state"], "landed", "{v}");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(45), "two lands took {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_lander_waits_for_the_merge_a_dead_one_left_running() {
+    let e = setup("mergeleft");
+    let (sid, path) = session(&e, "fc00000c");
+    commit(&path, "b.txt", "b\n", "b");
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let mark = e.main.join(".git/onelane/merge.json");
+    let mut merge = sleeper(4);
+    let t0 = Instant::now();
+    std::fs::write(&mark, serde_json::json!({"pid": merge.id(), "started": seconds}).to_string()).unwrap();
+    let waiter = std::thread::spawn(move || merge.wait()); // a process that nobody waits for still counts as alive
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert!(t0.elapsed() > Duration::from_millis(3500), "it did not wait: {:?}", t0.elapsed());
+    waiter.join().unwrap().unwrap();
+    assert!(!mark.exists(), "the mark goes with the merge");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_lander_leaves_word_of_its_merge() {
+    let e = setup("mergekill");
+    let (sid, path) = session(&e, "fc00000d");
+    commit(&path, "b.txt", "b\n", "b");
+    let (first, log) = (e.dir.join("first"), e.dir.join("log"));
+    let env = git_that(&e, &format!(
+        "case \"$*\" in *\"merge --ff-only\"*)\n if [ ! -f {0} ]; then touch {0}; sleep 3; $REAL \"$@\"; echo first >> {1}; exit 0; fi\n echo second >> {1};; esac",
+        first.display(), log.display()
+    ));
+    let mut one = Command::new(env!("CARGO_BIN_EXE_onelane"))
+        .args(["lander", "submit", "--session", &sid, "--ref", &format!("s/{sid}")])
+        .current_dir(&e.main).env("ONELANE_ROOT", &e.root).env("PATH", &env)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_for("the merge", || first.exists());
+    one.kill().unwrap();
+    one.wait().unwrap();
+    run(&e, &e.main, &["lander", "run", "--once"], &[("PATH", &env)], None);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(v[0]["state"], "landed", "{v}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "first", "the second lander started no merge of its own");
+    assert_eq!(git(&e.main, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn empty_entry_files_do_not_slow_the_queue() {
+    let e = setup("emptyentry");
+    let dir = e.main.join(".git/onelane/entries/gone0001");
+    std::fs::create_dir_all(&dir).unwrap();
+    let time = || {
+        let t0 = Instant::now();
+        onelane_ok(&e, &["lander", "run", "--once"]);
+        t0.elapsed()
+    };
+    let before = time();
+    for n in 1..=8 {
+        let f = std::fs::File::create(dir.join(format!("{n}.json"))).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+    let after = time();
+    assert!(after < before + Duration::from_secs(4), "reading the queue took {after:?}, and {before:?} before");
+}
+
+#[test]
+fn a_gate_command_gets_a_long_list_of_files() {
+    let e = setup("manyfiles");
+    let (sid, path) = session(&e, "e9e90001");
+    let long = "n".repeat(120);
+    for i in 0..1200 {
+        std::fs::write(path.join(format!("{long}{i}.txt")), "x\n").unwrap();
+    }
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "many files"]);
+    // `git grep -c` on the list the gate was given: it passes only when the last name is in there.
+    let gate = if cfg!(windows) {
+        format!("findstr /c:\"{long}1199.txt\" \"%ONELANE_CHANGED_FILES_PATH%\"")
+    } else {
+        format!("grep -q {long}1199.txt \"$ONELANE_CHANGED_FILES_PATH\"")
+    };
+    let (_, v) = submit(&e, &sid, &["--gate-cmd", &gate]);
+    assert_eq!(v["state"], "landed", "{}", v["detail"]);
+}
+
+#[test]
+fn a_submission_never_takes_over_a_wip_ref_that_holds_another_commit() {
+    let e = setup("wipref");
+    let (sid, path) = session(&e, "eaea0001");
+    commit(&path, "b.txt", "first\n", "first");
+    let first = git(&path, &["rev-parse", "HEAD"]);
+    git(&path, &["update-ref", &format!("refs/heads/wip/{sid}/1"), &first]);
+    git(&path, &["reset", "-q", "--hard", "main"]);
+    commit(&path, "c.txt", "second\n", "second");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert_eq!(git(&e.main, &["rev-parse", &format!("wip/{sid}/1")]), first, "the first commit keeps its name");
+}
+
+#[test]
+fn node_modules_skip_names_folders_that_are_not_searched() {
+    let e = setup("nmskip");
+    commit(&e.main, ".gitignore", "node_modules\nout/\n.venv\n", "ignore node_modules");
+    for dir in ["app", "archive"] {
+        std::fs::create_dir_all(e.main.join(dir).join("node_modules")).unwrap();
+        std::fs::write(e.main.join(dir).join("node_modules").join("x.js"), "x\n").unwrap();
+        commit(&e.main, &format!("{dir}/package.json"), "{}\n", "a package");
+    }
+    settings(&e, serde_json::json!({"node_modules_skip": ["archive"]}));
+    let (_, path) = session(&e, "ebeb0001");
+    assert!(path.join("app").join("node_modules").join("x.js").is_file());
+    assert!(!path.join("archive").join("node_modules").exists());
+}
+
+#[test]
+fn a_main_checkout_session_resumed_from_inside_a_session_drops_its_environment() {
+    let e = setup("envdrop");
+    settings(&e, serde_json::json!({"env": {"APP_WT": "{worktree}", "APP_ON": "1"}}));
+    transcript(&e, &plain(&e.main), ID_C, "from the main checkout", 5);
+    let inside = [("ONELANE", "1"), ("ONELANE_SESSION_WT", "/some/worktree"), ("APP_WT", "/some/worktree"), ("APP_ON", "1"), ("OTHER", "kept")];
+    for args in [vec!["-c"], vec!["-r", ID_C]] {
+        let r = start(&e, &args, &inside, None);
+        assert_eq!(r.args(), ["--resume", ID_C]);
+        assert!(!r.env.contains_key("APP_WT") && !r.env.contains_key("APP_ON"), "{args:?}: {:?}", r.env);
+        assert_eq!(r.env["OTHER"], "kept");
+    }
+    // Outside a session the same name is the person's own variable.
+    let r = start(&e, &["-c"], &[("APP_ON", "mine")], None);
+    assert_eq!(r.env["APP_ON"], "mine");
+}
+
+/// The next spare waits this long in the background, and the caller must not wait with it.
+#[cfg(windows)]
+const FILL_DELAY_S: &str = "45";
+
+#[cfg(windows)]
+fn start_with_spare(e: &Env, mut c: Command) -> Command {
+    assert!(spare(e, "fill")["made"].is_string());
+    let path = std::env::join_paths(std::iter::once(fake_claude(e)).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    for k in ["ONELANE", "ONELANE_MAIN", "ONELANE_SESSION_WT", "ONELANE_TRUNK"] {
+        c.env_remove(k);
+    }
+    c.current_dir(&e.main).stdin(Stdio::null()).env("PATH", path).env("FAKE_CLAUDE_OUT", &e.dir).env("CLAUDE_CONFIG_DIR", e.dir.join("claude-home"));
+    c.env("ONELANE_ROOT", &e.root).env("ONELANE_KEPT", &e.kept).env("ONELANE_SPARE_AFTER_S", FILL_DELAY_S);
+    c
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shell_pipeline_does_not_wait_for_the_background_worker() {
+    let e = setup("pipeline");
+    let libexec = git(&e.main, &["--exec-path"]);
+    let bash = Path::new(&libexec).ancestors().map(|d| d.join("bin").join("bash.exe")).find(|b| b.is_file()).expect("Git for Windows has bash");
+    let mut c = Command::new(bash);
+    c.args(["-c", "\"$ONELANE_EXE\" start --spare -p hi 2>&1 | tail -5"]).env("ONELANE_EXE", env!("CARGO_BIN_EXE_onelane"));
+    let mut c = start_with_spare(&e, c);
+    let t0 = Instant::now();
+    let o = c.output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(text.contains("fake claude ran"), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(30), "the pipeline took {:?}", t0.elapsed());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_background_worker_inherits_no_handle_of_its_caller() {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    type Handle = *mut std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(read: *mut Handle, write: *mut Handle, security: *const std::ffi::c_void, size: u32) -> i32;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+    }
+    let e = setup("handles");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_onelane"));
+    c.args(["start", "--spare", "hi"]).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut c = start_with_spare(&e, c);
+    // An inheritable pipe that is none of the child's three standard handles.
+    let (mut r, mut w): (Handle, Handle) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut pipe, held) = unsafe {
+        assert_ne!(CreatePipe(&mut r, &mut w, std::ptr::null(), 0), 0);
+        assert_ne!(SetHandleInformation(w, 1, 1), 0);
+        (std::fs::File::from_raw_handle(r), std::fs::File::from_raw_handle(w))
+    };
+    let mut child = c.spawn().unwrap();
+    drop(held);
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    let t0 = Instant::now();
+    let mut rest = Vec::new();
+    pipe.read_to_end(&mut rest).unwrap(); // returns when the last process that holds the other end lets go
+    assert!(t0.elapsed() < Duration::from_secs(30), "the pipe stayed open for {:?}", t0.elapsed());
+}
+
+// ------------------------------------------------------------------ a deletion that was interrupted
+
+/// Sweep with every session counted as closed unless its process runs. Returns what it did with `sid`.
+fn sweep_once(e: &Env, sid: &str) -> (&'static str, Value) {
+    let (_, out) = run(e, &e.main, &["wt", "sweep", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    for what in ["removed", "kept"] {
+        if let Some(r) = v[what].as_array().unwrap().iter().find(|r| r["sid"] == sid) {
+            return (what, r.clone());
+        }
+    }
+    panic!("{sid} is not in {v}");
+}
+
+#[test]
+fn the_sweep_removes_a_half_deleted_worktree_and_keeps_one_with_work() {
+    let e = setup("halfdeleted");
+    let data = e.main.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    for i in 0..3000 {
+        std::fs::write(data.join(format!("f{i}.txt")), format!("text {i}\n")).unwrap();
+    }
+    std::fs::write(e.main.join("empty.txt"), "").unwrap();
+    git(&e.main, &["add", "-A"]);
+    git(&e.main, &["commit", "-q", "-m", "many files"]);
+    let (sid, path) = session(&e, "dede0001");
+    commit(&path, "mine.txt", "mine\n", "the session's work");
+    assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+    std::fs::create_dir_all(path.join("out")).unwrap();
+    std::fs::write(path.join("out").join("report.txt"), "made by the session\n").unwrap();
+
+    // The deletion stopped here: no index, most files gone, some cut to nothing.
+    git(&path, &["read-tree", "--empty"]);
+    for i in 0..2990 {
+        std::fs::remove_file(path.join("data").join(format!("f{i}.txt"))).unwrap();
+    }
+    for i in 2990..2995 {
+        std::fs::write(path.join("data").join(format!("f{i}.txt")), "").unwrap();
+    }
+    let index = PathBuf::from(git(&path, &["rev-parse", "--path-format=absolute", "--git-path", "index"]));
+    let before = std::fs::read(&index).unwrap();
+    let stays = |why: &str| {
+        let was = std::fs::read(&index).unwrap();
+        let (what, r) = sweep_once(&e, &sid);
+        assert_eq!(what, "kept", "{why}: {r}");
+        assert!(path.join("mine.txt").is_file(), "{why}");
+        assert!(std::fs::read(&index).unwrap() == was, "{why}: the check wrote to the index");
+    };
+
+    let last = path.join("data").join("f2999.txt");
+    std::fs::write(&last, "text 2999, edited\n").unwrap();
+    stays("one real edit among thousands of missing files");
+    std::fs::write(&last, "text 2999\n").unwrap();
+
+    std::fs::write(path.join("notes.txt"), "new\n").unwrap();
+    stays("a new file");
+    std::fs::remove_file(path.join("notes.txt")).unwrap();
+
+    let ignore = path.join(".gitignore");
+    let rules = std::fs::read(&ignore).unwrap();
+    std::fs::remove_file(&ignore).unwrap();
+    stays("without .gitignore the session's output counts as a new file");
+    std::fs::write(&ignore, rules).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = path.join("empty.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stays("a change to a file that is empty in HEAD");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    git(&path, &["add", "mine.txt"]);
+    stays("an index that holds a file");
+    git(&path, &["read-tree", "--empty"]);
+
+    git(&e.main, &["worktree", "lock", &path.to_string_lossy()]);
+    stays("a locked worktree");
+    git(&e.main, &["worktree", "unlock", &path.to_string_lossy()]);
+
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let more = git(&path, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "not landed"]);
+    let branch = format!("refs/heads/s/{sid}");
+    git(&path, &["update-ref", &branch, &more]);
+    stays("a commit that has not landed");
+    git(&path, &["update-ref", &branch, &head]);
+
+    let record = e.main.join(".git").join("onelane").join("worktrees").join(format!("{sid}.json"));
+    let was = std::fs::read_to_string(&record).unwrap();
+    let mut open: Value = serde_json::from_str(&was).unwrap();
+    open["pid"] = serde_json::json!(std::process::id());
+    std::fs::write(&record, open.to_string()).unwrap();
+    stays("a session that is open");
+    std::fs::write(&record, was).unwrap();
+
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 1, "only the sweep may do this: {v}");
+    assert!(v["reason"].as_str().unwrap().starts_with("dirty"), "{v}");
+
+    // Every reason is gone again, so each one above was what kept it.
+    assert!(std::fs::read(&index).unwrap() == before);
+    let (what, r) = sweep_once(&e, &sid);
+    assert_eq!(what, "removed", "{r}");
+    assert_eq!(r["half_deleted"], true, "{r}");
+    assert!(!path.exists());
+    assert!(e.kept.join(&sid).join("out").join("report.txt").is_file(), "the ignored file was kept: {r}");
+    let left = std::fs::read_dir(e.main.join(".git").join("onelane")).unwrap().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("compare.")).count();
+    assert_eq!(left, 0, "the temporary indexes are gone");
 }

@@ -221,7 +221,13 @@ fn open(argv: &[String]) -> Res<i32> {
     };
     if let Some(f) = found.as_ref().filter(|f| f.worktree.is_none()) {
         // It started in the main checkout, without onelane. It goes on there the same way.
-        return Ok(run_claude(&f.cwd, &rest, &SESSION_VARS, &[]));
+        // Started from inside a session, it would inherit what the `env` setting gave that one.
+        // Outside a session, a variable with the same name is the person's own.
+        let mut clear = SESSION_VARS.to_vec();
+        if envs("ONELANE_SESSION_WT").is_some() {
+            clear.extend(c.env.iter().map(|(k, _)| k.as_str()));
+        }
+        return Ok(run_claude(&f.cwd, &rest, &clear, &[]));
     }
 
     let pinned = std::path::Path::new(&pj(&c.state_dir(), "trunk")).is_file();
