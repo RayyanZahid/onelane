@@ -1028,9 +1028,16 @@ impl<'a> Lander<'a> {
             }
             let tg = now();
             let mut cmds = self.c.gate_cmds.clone();
-            for cmd in members.iter().flat_map(|(e, _, _)| gates_of(e)) {
-                if !cmds.contains(&cmd) {
-                    cmds.push(cmd);
+            for (e, _, _) in &members {
+                // A session can submit a commit again with a gate while the first submission still waits.
+                // This land puts the commit on trunk for both, so the later one's gates run here too.
+                let again = self.entries(Some(&s(e, "session"))).into_iter().filter(|x| {
+                    u(x, "n") > u(e, "n") && s(x, "state") == "queued" && s(x, "head") == s(e, "head")
+                });
+                for cmd in gates_of(e).into_iter().chain(again.flat_map(|x| gates_of(&x))) {
+                    if !cmds.contains(&cmd) {
+                        cmds.push(cmd);
+                    }
                 }
             }
             let (ok, why) = self.run_gates(&old, &tip, &cmds)?;

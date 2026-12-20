@@ -12,7 +12,7 @@ The `model` workflow runs when a pull request changes `model/`, `src/lander.rs`,
 
 - [`OneLane.tla`](OneLane.tla) is the model.
 - [`check.py`](check.py) names every run and what it must show.
-- [`code_differences.py`](code_differences.py) holds 38 cases that drive the real program. `RECORDED` says which ones differ. When you fix one, take its name out, or the job fails.
+- [`code_differences.py`](code_differences.py) holds 39 cases that drive the real program. `RECORDED` says which ones differ. When you fix one, take its name out, or the job fails.
 
 ## What does the model say?
 
@@ -55,11 +55,11 @@ The pass is not empty. All 36 actions of the design ran, 34 named situations had
 
 Yes, all 28 runs with a fault, each by the rule it was aimed at. Two put in what 0.7.1 does, 12 put in what earlier versions did, and 14 are our own, such as dropping the lock, skipping the gate or treating an unknown answer as yes. `FAULTS` in `check.py` lists them.
 
-The cases can see faults too. On 0.4.0, 36 of the 38 differ, and the other two describe harm that came in with 0.5. On 0.7.0, 9 differ.
+The cases can see faults too. On 0.4.0, 37 of the 39 differ, and the other two describe harm that came in with 0.5. On 0.7.0, 10 differ.
 
 ## Where does 0.7.1 differ?
 
-35 of the 38 cases match the model. The rest are ranked here by harm. None of them loses a commit.
+36 of the 39 cases match the model. The rest are ranked here by harm. None of them loses a commit.
 
 ### Shown by running the program
 
@@ -93,6 +93,7 @@ Each of these has a case that differs on 0.7.0 and matches now.
 | A lander ignored an earlier merge after five minutes | `long_merge_is_ignored` |
 | A commit added to a branch during its delete lost its name | `commit_during_the_branch_delete_lost` |
 | A gate given with one submission bounced other sessions' entries | `gate_of_one_submission_bounces_another` |
+| A commit submitted again with a gate could land without it | `gate_added_to_a_queued_commit_skipped` |
 
 ## What is not covered?
 

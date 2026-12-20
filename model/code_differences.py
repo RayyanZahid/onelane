@@ -352,6 +352,20 @@ def gate_of_one_submission_bounces_another(r):
 
 
 @case
+def gate_added_to_a_queued_commit_skipped(r):
+    """A commit waits in the queue. Its session submits it again with a gate, and another process lands it."""
+    sid, p = r.session("bbbb000d")
+    r.commit(p, {"b.txt": "b\n"}, "b")
+    r.ol("lander", "stop")
+    r.submit(sid)
+    r.submit(sid, "--gate-cmd", "false")
+    r.ol("lander", "resume")
+    r.ol("lander", "run", "--once")
+    states = [e["state"] for e in r.entries(sid)]
+    return (r.main / "b.txt").exists(), f"submitted again with --gate-cmd false: {states}"
+
+
+@case
 def gates_of_a_batch_skipped(r):
     """Two entries with a gate each land in one batch. Both gates must see the commit that lands."""
     for sid, name in (("bbbb000b", "b"), ("bbbb000c", "c")):
@@ -702,6 +716,7 @@ RECORDED = {
         "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "overtaken_entry_false_bounce",
         "older_land_hides_a_bounce", "failed_listing_overwrites_a_wip_ref", "killed_merge_blocks_later_lands",
         "long_merge_is_ignored", "commit_during_the_branch_delete_lost", "gate_of_one_submission_bounces_another",
+        "gate_added_to_a_queued_commit_skipped",
     },
     # These two came later. 0.4.0 refused to remove the amended worktree, and its patch comparison
     # took the reverted commit for landed.

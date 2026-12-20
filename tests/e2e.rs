@@ -2472,6 +2472,24 @@ fn a_gate_given_with_a_submission_does_not_run_for_others() {
 }
 
 #[test]
+fn a_gate_added_to_a_commit_that_waits_still_runs() {
+    let e = setup("addedgate");
+    let (sid, path) = session(&e, "fc000016");
+    commit(&path, "b.txt", "b\n", "b");
+    queue(&e, &sid, &[]);
+    queue(&e, &sid, &["--gate-cmd", "exit 3"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+    assert!(v.as_array().unwrap().iter().all(|x| x["reason"] == "gate_failed"), "{v}");
+    assert!(!e.main.join("b.txt").exists());
+    // Submitted again without the gate, it lands.
+    queue(&e, &sid, &[]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert!(e.main.join("b.txt").is_file());
+}
+
+#[test]
 fn a_batch_runs_the_gates_of_every_member_on_what_lands() {
     let e = setup("batchgates");
     let seen = |n: &str| e.main.parent().unwrap().join(format!("{n}.gate-saw"));
