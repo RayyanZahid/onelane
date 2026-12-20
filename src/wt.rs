@@ -928,6 +928,17 @@ pub fn sync(c: &Cfg, path: &str) -> Value {
     if !fetch.ok() {
         return json!({"ok": false, "step": "fetch", "detail": fetch.err()});
     }
+    // A rebase leaves an amended commit out when trunk holds the landed one, and the amendment is lost.
+    match Lander::new(c).rewritten_in(path) {
+        Ok(None) => {}
+        Ok(Some(landed)) => {
+            return json!({"ok": false, "step": "rewritten",
+                          "detail": format!("the landed commit {landed} was amended, dropped or squashed here, and {} still differs from these files", c.trunk),
+                          "hint": format!("to land the files as they are: {}   (to keep what {} has: git rebase {})",
+                                          crate::lander::RESTATE.replace("{landed}", &landed), c.trunk, c.trunk)});
+        }
+        Err(e) => return json!({"ok": false, "step": "rewritten", "detail": e}),
+    }
     // A plain rebase drops merge commits, and any work only they hold goes with them.
     let m = git_in(path, &["rev-list", "--merges", "--max-count=1", "FETCH_HEAD..HEAD"]);
     if !m.ok() || !m.text().is_empty() {
@@ -985,6 +996,9 @@ fn submit_orphan(c: &Cfg, sid: &str, path: &str, branch: Option<&str>) -> Value 
         let sres = sync(c, path);
         if sres["ok"].as_bool() != Some(true) {
             let _ = git_in(path, &["rebase", "--abort"]);
+            if sres["step"].as_str() == Some("rewritten") {
+                return json!({"state": "bounced", "needs_human": true, "reason": sres["detail"], "hint": sres["hint"]});
+            }
             return json!({"state": "bounced", "needs_human": true,
                           "reason": format!("rebase onto trunk conflicts ({})", sres["step"].as_str().unwrap_or("?"))});
         }

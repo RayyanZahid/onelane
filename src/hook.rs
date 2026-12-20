@@ -106,7 +106,7 @@ fn detect_nested(cwd: &str) -> Option<Wt> {
         return None;
     }
     let branch = l[3].strip_prefix("refs/heads/")?.to_string(); // None on a detached HEAD
-    let sid = format!("sa{}", &sha1_hex(&branch)[..8]);
+    let sid = crate::lander::nested_sid(&branch);
     let main = envs("ONELANE_MAIN").map(|m| canon(&m)).unwrap_or_else(|| parent(&canon(l[1])));
     Some(Wt { wt: top, main, sid, branch })
 }
@@ -444,6 +444,17 @@ fn show_bounce(event: &str) -> i32 {
     0
 }
 
+/// How a session that rewrote a landed commit says what it wants.
+fn restate(c: &Cfg, bounce: &Value) -> String {
+    format!(
+        "To land the files as they are now, put them in a new commit on top of the landed one:\n  {}\n  \
+         # then `git show --stat` must list only changes you want on {}\n\
+         To keep what {} has instead: git rebase {}",
+        crate::lander::RESTATE.replace("{landed}", bounce["rewrote"].as_str().unwrap_or("<landed commit>")),
+        c.trunk, c.trunk, c.trunk
+    )
+}
+
 /// What to tell the session about the bounce of worktree `w`, and the entry it is about. None when
 /// there is nothing new. `child`: `w` belongs to a subagent of the session, which has finished.
 fn bounce_text(c: &Cfg, w: &Wt, child: bool) -> Option<(String, String)> {
@@ -484,6 +495,7 @@ fn bounce_text(c: &Cfg, w: &Wt, child: bool) -> Option<(String, String)> {
                 crate::lander::FLATTEN.replace("{trunk}", &c.trunk)
             ),
             "gate_failed" => "Fix the failure there and commit.".to_string(),
+            "rewritten" => format!("Work in that folder: cd \"{}\"\n{}", w.wt, restate(c, &bounce)),
             _ => format!(
                 "Bring it up to date:\n  onelane wt sync --path \"{}\"\n  \
                  # if it stops, resolve each file there, then: git add <file> && git rebase --continue",
@@ -501,6 +513,8 @@ fn bounce_text(c: &Cfg, w: &Wt, child: bool) -> Option<(String, String)> {
     }
     let steps = if reason == "overtaken" {
         "Nothing to do, unless one of those commits is still wanted.".to_string()
+    } else if reason == "rewritten" {
+        format!("Work in this worktree ({}).\n{}\nThen end your turn: the Stop hook submits the result.", w.wt, restate(c, &bounce))
     } else if reason == "merge_commit" {
         format!(
             "This branch holds a merge commit, which the lander can't replay. Flatten it in this worktree ({}):\n  {}\n\

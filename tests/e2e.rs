@@ -2093,3 +2093,210 @@ fn no_commit_can_be_made_after_the_last_look() {
         assert_ne!(std::fs::read_to_string(&said).unwrap().trim(), "0", "the commit is refused, so its author knows");
     }
 }
+
+// ------------------------------------------------------------------ a landed commit that was rewritten
+
+/// Commit x.txt and unwanted.txt, land both, and then amend the commit so it holds only x.txt.
+fn land_then_amend(e: &Env, id: &str, replayed: bool) -> (String, PathBuf, String) {
+    let (sid, path) = session(e, id);
+    std::fs::write(path.join("unwanted.txt"), "remove me\n").unwrap();
+    commit(&path, "x.txt", "x\n", "work");
+    if replayed {
+        commit(&e.main, "other.txt", "other\n", "trunk moves");
+    }
+    let landed = git(&path, &["rev-parse", "HEAD"]);
+    let (_, v) = submit(e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert_eq!(v["sha"] != v["head"], replayed, "{v}");
+    git(&path, &["rm", "-q", "unwanted.txt"]);
+    git(&path, &["commit", "-q", "--amend", "-m", "work, without the file"]);
+    (sid, path, landed)
+}
+
+fn assert_rewritten(e: &Env, sid: &str, path: &Path, landed: &str) {
+    let head = git(path, &["rev-parse", "HEAD"]);
+    let trunk = git(&e.main, &["rev-parse", "main"]);
+    let (_, v) = submit(e, sid, &[]);
+    assert_eq!(v["reason"], "rewritten", "{v}");
+    assert!(v["fix"].as_str().unwrap().contains(&format!("git reset --soft {landed} && git commit")), "{v}");
+    assert_eq!(git(&e.main, &["rev-parse", "main"]), trunk, "trunk did not move");
+    assert_eq!(git(&e.main, &["rev-parse", v["ref"].as_str().unwrap()]), head, "the wip ref stays");
+    assert!(!e.main.join(format!(".git/onelane/landed/{head}")).exists(), "no landed record");
+    let (code, r) = onelane(e, &["wt", "remove", "--session", sid]);
+    assert_eq!(code, 1, "{r}");
+    assert!(r["reason"].as_str().unwrap().starts_with("unlanded"), "{r}");
+    run(e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), head, "the sweep does not rebase it away");
+    assert_eq!(git(&e.main, &["rev-parse", &format!("s/{sid}")]), head);
+    let (_, y) = onelane(e, &["wt", "sync", "--path", &path.to_string_lossy()]);
+    assert_eq!(y["step"], "rewritten", "{y}");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]), head, "nor does a sync");
+}
+
+/// The steps the bounce names.
+fn restate(path: &Path, landed: &str) {
+    git(path, &["reset", "-q", "--soft", landed]);
+    git(path, &["commit", "-q", "-m", "the files as they are now"]);
+}
+
+#[test]
+fn a_file_amended_out_after_landing_is_not_called_landed() {
+    for replayed in [false, true] {
+        let e = setup("amend");
+        let (sid, path, landed) = land_then_amend(&e, "fb000001", replayed);
+        commit(&e.main, "later.txt", "later\n", "somebody else's work");
+        assert_rewritten(&e, &sid, &path, &landed);
+
+        let (ps, ms) = hook_env(&e, &path);
+        let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+        let (_, out) = run(&e, &path, &["hook", "post-tool"], &env, Some(&serde_json::json!({"cwd": ps}).to_string()));
+        for want in ["rewritten", "unwanted.txt", "git reset --soft", &landed, "git rebase main"] {
+            assert!(out.contains(want), "{want} is missing: {out}");
+        }
+        assert!(!out.contains("wt sync"), "a sync would drop the amendment: {out}");
+
+        restate(&path, &landed);
+        let (_, v) = submit(&e, &sid, &[]);
+        assert_eq!(v["state"], "landed", "{v}");
+        assert!(!e.main.join("unwanted.txt").exists());
+        assert!(e.main.join("x.txt").is_file() && e.main.join("later.txt").is_file());
+        let (code, r) = onelane(&e, &["wt", "remove", "--session", &sid]);
+        assert_eq!(code, 0, "{r}");
+    }
+}
+
+#[test]
+fn keeping_what_trunk_has_resolves_a_rewritten_commit() {
+    let e = setup("amendkeep");
+    let (sid, path, landed) = land_then_amend(&e, "fb000002", true);
+    assert_rewritten(&e, &sid, &path, &landed);
+    git(&path, &["rebase", "-q", "main"]);
+    commit(&path, "next.txt", "next\n", "next");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert!(e.main.join("unwanted.txt").is_file() && e.main.join("next.txt").is_file());
+}
+
+#[test]
+fn an_amendment_is_not_lost_when_the_entry_also_adds_work() {
+    let e = setup("amendadd");
+    let (sid, path, landed) = land_then_amend(&e, "fb000003", false);
+    commit(&path, "y.txt", "y\n", "more work");
+    assert_rewritten(&e, &sid, &path, &landed);
+    restate(&path, &landed);
+    assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+    assert!(e.main.join("y.txt").is_file() && !e.main.join("unwanted.txt").exists());
+}
+
+#[test]
+fn a_squash_of_two_landed_commits_lands_only_when_trunk_has_its_files() {
+    for drops in [false, true] {
+        let e = setup("squash");
+        let (sid, path) = session(&e, "fb000004");
+        let base = git(&path, &["rev-parse", "HEAD"]);
+        commit(&path, "one.txt", "1\n", "one");
+        assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+        commit(&e.main, "other.txt", "other\n", "trunk moves");
+        commit(&path, "two.txt", "2\n", "two");
+        let landed = git(&path, &["rev-parse", "HEAD"]);
+        assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+        git(&path, &["reset", "-q", "--soft", &base]);
+        if drops {
+            git(&path, &["rm", "-q", "-f", "one.txt"]);
+        }
+        git(&path, &["commit", "-q", "-m", "both in one"]);
+        if drops {
+            assert_rewritten(&e, &sid, &path, &landed);
+            continue;
+        }
+        let trunk = git(&e.main, &["rev-parse", "main"]);
+        let (_, v) = submit(&e, &sid, &[]);
+        assert_eq!(v["state"], "landed", "trunk has exactly these files: {v}");
+        assert_eq!(git(&e.main, &["rev-parse", "main"]), trunk);
+        assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    }
+}
+
+#[test]
+fn a_change_that_is_already_on_trunk_counts_as_landed() {
+    // Somebody else landed the same change.
+    let e = setup("same");
+    let (s1, p1) = session(&e, "fb000005");
+    let (s2, p2) = session(&e, "fb000006");
+    commit(&p1, "x.txt", "x\n", "mine");
+    commit(&p2, "x.txt", "x\n", "the same");
+    for s in [&s1, &s2] {
+        let (_, v) = submit(&e, s, &[]);
+        assert_eq!(v["state"], "landed", "{v}");
+    }
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &s2]).0, 0);
+
+    // The session took a file out of its landed commit, and somebody else took it out of trunk.
+    let (sid, _, _) = land_then_amend(&e, "fb000007", true);
+    git(&e.main, &["rm", "-q", "unwanted.txt"]);
+    git(&e.main, &["commit", "-q", "-m", "take the file out"]);
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+
+    // Only the message of a landed commit changed.
+    let (sid, path) = session(&e, "fb000008");
+    commit(&path, "z.txt", "z\n", "z");
+    assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+    git(&path, &["commit", "-q", "--amend", "-m", "a better message"]);
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+}
+
+#[test]
+fn a_rewrite_is_seen_when_the_land_was_never_written_down() {
+    let e = setup("crashamend");
+    let (sid, path, landed) = land_then_amend(&e, "fb000009", true);
+    // The lander died between moving trunk and writing the entry, so the entry is tried again first.
+    let entry = e.main.join(format!(".git/onelane/entries/{sid}/1.json"));
+    let was = std::fs::read_to_string(&entry).unwrap().replace("\"landed\"", "\"queued\"");
+    std::fs::write(&entry, was).unwrap();
+    assert_rewritten(&e, &sid, &path, &landed);
+    assert!(std::fs::read_to_string(&entry).unwrap().contains("\"landed\""), "the first entry did land");
+}
+
+#[test]
+fn a_rewrite_is_seen_when_both_versions_wait_in_one_batch() {
+    let e = setup("batchamend");
+    let (sid, path) = session(&e, "fb00000a");
+    let branch = format!("s/{sid}");
+    onelane(&e, &["lander", "stop"]);
+    std::fs::write(path.join("unwanted.txt"), "remove me\n").unwrap();
+    commit(&path, "x.txt", "x\n", "work");
+    let queue = || assert_eq!(onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch]).1["state"], "queued");
+    queue();
+    git(&path, &["rm", "-q", "unwanted.txt"]);
+    git(&path, &["commit", "-q", "--amend", "-m", "without the file"]);
+    queue();
+    onelane(&e, &["lander", "resume"]);
+    onelane_ok(&e, &["lander", "run", "--once", "--batch", "4"]);
+    let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
+    assert_eq!((&v[0]["state"], &v[1]["reason"]), (&Value::from("landed"), &Value::from("rewritten")), "{v}");
+}
+
+#[test]
+fn a_rewrite_is_judged_by_branch() {
+    let e = setup("branchamend");
+    let (_, parent) = session(&e, "fb00000b");
+    let child = claude_worktree(&parent, "agent-a1");
+    let land = |sid: &str, rf: &str| onelane(&e, &["lander", "submit", "--session", sid, "--ref", rf, "--wait"]).1;
+    std::fs::write(child.join("unwanted.txt"), "remove me\n").unwrap();
+    commit(&child, "x.txt", "x\n", "subagent work");
+    assert_eq!(land("saf7620e06", "worktree-agent-a1")["state"], "landed");
+    // Another branch of the same session need not hold the first one.
+    let base = git(&e.main, &["rev-parse", "main~1"]);
+    let side = e.dir.join("side");
+    git(&e.main, &["worktree", "add", "-q", "-b", "side", &side.to_string_lossy(), &base]);
+    commit(&side, "side.txt", "side\n", "side work");
+    let v = land("saf7620e06", "side");
+    assert_eq!(v["state"], "landed", "{v}");
+    // The hook that removes a subagent's worktree submits its branch under another session id.
+    git(&child, &["rm", "-q", "unwanted.txt"]);
+    git(&child, &["commit", "-q", "--amend", "-m", "without the file"]);
+    let v = land("agent-a1", "worktree-agent-a1");
+    assert_eq!(v["reason"], "rewritten", "{v}");
+}
