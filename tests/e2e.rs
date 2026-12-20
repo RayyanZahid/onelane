@@ -2350,3 +2350,20 @@ fn node_modules_skip_names_folders_that_are_not_searched() {
     assert!(path.join("app").join("node_modules").join("x.js").is_file());
     assert!(!path.join("archive").join("node_modules").exists());
 }
+
+#[test]
+fn a_main_checkout_session_resumed_from_inside_a_session_drops_its_environment() {
+    let e = setup("envdrop");
+    settings(&e, serde_json::json!({"env": {"APP_WT": "{worktree}", "APP_ON": "1"}}));
+    transcript(&e, &plain(&e.main), ID_C, "from the main checkout", 5);
+    let inside = [("ONELANE", "1"), ("ONELANE_SESSION_WT", "/some/worktree"), ("APP_WT", "/some/worktree"), ("APP_ON", "1"), ("OTHER", "kept")];
+    for args in [vec!["-c"], vec!["-r", ID_C]] {
+        let r = start(&e, &args, &inside, None);
+        assert_eq!(r.args(), ["--resume", ID_C]);
+        assert!(!r.env.contains_key("APP_WT") && !r.env.contains_key("APP_ON"), "{args:?}: {:?}", r.env);
+        assert_eq!(r.env["OTHER"], "kept");
+    }
+    // Outside a session the same name is the person's own variable.
+    let r = start(&e, &["-c"], &[("APP_ON", "mine")], None);
+    assert_eq!(r.env["APP_ON"], "mine");
+}
