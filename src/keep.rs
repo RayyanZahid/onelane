@@ -179,9 +179,14 @@ pub fn ledger_path(c: &Cfg) -> String {
     pj(&c.state_dir(), "made.jsonl")
 }
 
+/// Claude Code's own folder: $CLAUDE_CONFIG_DIR when set, else ~/.claude.
+pub fn claude_home() -> String {
+    envs("CLAUDE_CONFIG_DIR").unwrap_or_else(|| pj(&home(), ".claude"))
+}
+
 /// Where Claude Code files the transcripts of a session started in `path`.
 pub fn transcript_dir(path: &str) -> String {
-    pj(&pj(&pj(&home(), ".claude"), "projects"), &project_name(&norm(path)))
+    pj(&pj(&claude_home(), "projects"), &project_name(&norm(path)))
 }
 
 /// Claude Code turns every character that is not a letter or a digit into '-'.

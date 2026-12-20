@@ -10,6 +10,7 @@ mod keep;
 mod lander;
 mod rules;
 mod secrets;
+mod sessions;
 mod start;
 mod util;
 mod wt;
@@ -24,6 +25,8 @@ const HELP: &str = "onelane: one git worktree per Claude Code session, and one l
 
   onelane init                                   turn on per-worktree git config (once per repository)
   onelane start [--full] [claude args...]        open a Claude Code session in its own worktree
+  onelane start -c | -r [<id or words>]          go on with an earlier session, wherever it started
+
   onelane wt create --session <id> [--base <ref>] [--full] [--pid N] [--no-links]
   onelane wt remove (--session <id> | --path <dir>) [--force] [--force-branch]
   onelane wt list

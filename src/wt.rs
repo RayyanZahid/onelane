@@ -248,6 +248,20 @@ fn opened(c: &Cfg, sid: &str, branch: &str, t0: f64, extra: Value) {
     emit(c, Event { verb: "git.worktree_open", ok: true, elapsed_s: now() - t0, session: sid, subject: branch, files: None, error_kind: None, extra });
 }
 
+/// Open the worktree folder `name` under the root for a session that goes on there. Its name need
+/// not match the session's id. A worktree that was removed is made again under the same name.
+pub fn reopen(c: &Cfg, name: &str, pid: Option<u32>, claude_sid: &str) -> Res<Value> {
+    ensure_ext(c)?;
+    let path = pj(&canon(&c.root), name);
+    if let Some(info) = registered(&c.main)?.get(&ckey(&path)) {
+        return reuse(c, name, &path, info, pid, Some(claude_sid), now());
+    }
+    if sid8(name)? != name {
+        return Err(format!("{path}, where this session started, is gone"));
+    }
+    create(c, name, None, false, pid, Some(claude_sid), true)
+}
+
 pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Option<u32>, claude_sid: Option<&str>, links: bool) -> Res<Value> {
     let t0 = now();
     ensure_ext(c)?;

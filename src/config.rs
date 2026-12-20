@@ -40,6 +40,8 @@ pub struct Cfg {
     pub session_name: Option<String>,
     pub lander_email: Option<String>,
     pub lander_name: String,
+    /// Extra environment variables for `start`.
+    pub env: Vec<(String, String)>,
     /// The file events are appended to, and constant fields for every row.
     pub events: Option<String>,
     pub event_fields: serde_json::Map<String, Value>,
@@ -56,6 +58,17 @@ fn fstr(file: &Option<Value>, k: &str) -> Option<String> {
 
 fn fbool(file: &Option<Value>, k: &str) -> Option<bool> {
     file.as_ref()?.get(k)?.as_bool()
+}
+
+/// A JSON object of text values. Numbers and booleans are written out as text.
+fn fmap(file: &Option<Value>, k: &str) -> Vec<(String, String)> {
+    let obj = file.as_ref().and_then(|f| f.get(k)).and_then(|v| v.as_object());
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        _ => None,
+    };
+    obj.into_iter().flatten().filter(|(k, _)| !k.is_empty() && !k.contains(['=', '\0'])).filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect()
 }
 
 /// The main checkout: the flag, else $ONELANE_MAIN, else the parent of the common git dir.
@@ -183,6 +196,7 @@ impl Cfg {
             session_name: fstr(&file, "session_name"),
             lander_email: fstr(&file, "lander_email"),
             lander_name: fstr(&file, "lander_name").unwrap_or_else(|| "onelane-lander".to_string()),
+            env: fmap(&file, "env"),
             events,
             event_fields: file.as_ref().and_then(|f| f.get("event_fields")).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
         })

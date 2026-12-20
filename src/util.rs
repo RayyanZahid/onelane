@@ -36,6 +36,22 @@ pub fn iso_utc(t: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}+00:00", s / 3600, s / 60 % 60, s % 60, ms % 1000)
 }
 
+pub fn uuid4() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded from the operating system for each instance.
+    let mut bytes = [0u8; 16];
+    for chunk in bytes.chunks_mut(8) {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(now_ns());
+        h.write_u32(std::process::id());
+        chunk.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
 pub fn sleep(s: f64) {
     std::thread::sleep(Duration::from_secs_f64(if s > 0.0 { s } else { 0.0 }));
 }
@@ -397,6 +413,37 @@ pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i
     let mut out = t1.join().unwrap_or_default();
     out.extend(t2.join().unwrap_or_default());
     (code, String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Ctrl+C in a terminal reaches onelane and the claude it started. claude decides what it means, so
+/// onelane stays until claude ends. Otherwise the shell prompt would come back under a live session.
+#[cfg(windows)]
+pub fn outlive_ctrl_c() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(h: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+    extern "system" fn handled(event: u32) -> i32 {
+        i32::from(event <= 1) // CTRL_C_EVENT and CTRL_BREAK_EVENT
+    }
+    // A child does not inherit a handler function, so claude still sees the key.
+    unsafe {
+        SetConsoleCtrlHandler(handled, 1);
+    }
+}
+
+#[cfg(unix)]
+pub fn outlive_ctrl_c() {
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    extern "C" fn nothing(_: i32) {}
+    // exec resets a handled signal to its default, so claude still sees the key. An ignored one
+    // would stay ignored.
+    unsafe {
+        signal(2, nothing); // SIGINT
+        signal(3, nothing); // SIGQUIT
+    }
 }
 
 /// Start this same binary again as a background process that outlives the caller.

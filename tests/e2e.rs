@@ -1162,6 +1162,108 @@ fn settings(e: &Env, v: Value) {
     std::fs::write(e.main.join(".git").join("info").join("exclude"), ".onelane.json\n").unwrap();
 }
 
+/// The real spelling of a path: no symlink, no Windows short name, no `\\?\`.
+fn plain(p: &Path) -> String {
+    let s = std::fs::canonicalize(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// A stand-in for claude. It writes down the arguments, folder and environment it got.
+const FAKE_CLAUDE: &str = r#"
+use std::io::Write;
+fn main() {
+    let out = std::path::PathBuf::from(std::env::var("FAKE_CLAUDE_OUT").unwrap());
+    let args: Vec<String> = std::env::args().skip(1).map(|a| a + "\0").collect();
+    let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}\0")).collect();
+    std::fs::write(out.join("cwd"), std::env::current_dir().unwrap().to_str().unwrap()).unwrap();
+    std::fs::write(out.join("env"), env.concat()).unwrap();
+    std::fs::write(out.join("args"), args.concat()).unwrap();
+    println!("fake claude ran");
+    std::io::stdout().flush().unwrap();
+    if let Ok(ms) = std::env::var("FAKE_CLAUDE_MS") {
+        std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+    }
+    std::process::exit(7);
+}
+"#;
+
+fn fake_claude(e: &Env) -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let exe = BUILT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("onelane-fake-claude-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fake.rs"), FAKE_CLAUDE).unwrap();
+        let exe = dir.join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+        let st = Command::new("rustc").arg("-o").arg(&exe).arg(dir.join("fake.rs")).current_dir(env!("CARGO_MANIFEST_DIR")).status();
+        assert!(st.expect("rustc runs").success());
+        exe
+    });
+    let bin = e.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let to = bin.join(exe.file_name().unwrap());
+    if !to.exists() {
+        std::fs::copy(exe, &to).unwrap();
+    }
+    bin
+}
+
+struct Started {
+    code: i32,
+    out: String,
+    /// None when claude was never started.
+    args: Option<Vec<String>>,
+    cwd: String,
+    env: std::collections::HashMap<String, String>,
+}
+
+/// Run `onelane start` with the stand-in claude on the PATH.
+fn start(e: &Env, args: &[&str], extra: &[(&str, &str)], stdin: Option<&str>) -> Started {
+    let bin = fake_claude(e);
+    let out = e.dir.join(format!("started-{}", COUNTER.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&out).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let cfg = e.dir.join("claude-home");
+    let mut env = vec![("PATH", path.to_str().unwrap()), ("FAKE_CLAUDE_OUT", out.to_str().unwrap()), ("CLAUDE_CONFIG_DIR", cfg.to_str().unwrap())];
+    env.extend_from_slice(extra);
+    let mut all = vec!["start"];
+    all.extend_from_slice(args);
+    let (code, text) = run(e, &e.main, &all, &env, stdin);
+    let read = |n: &str| std::fs::read_to_string(out.join(n)).ok();
+    let list = |t: String| -> Vec<String> { t.split_terminator('\0').map(|x| x.to_string()).collect() };
+    Started {
+        code,
+        out: text,
+        args: read("args").map(list),
+        cwd: read("cwd").unwrap_or_default(),
+        env: read("env").map(list).unwrap_or_default().iter().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+    }
+}
+
+impl Started {
+    fn args(&self) -> Vec<&str> {
+        self.args.as_ref().unwrap_or_else(|| panic!("claude never started: {}", self.out)).iter().map(|x| x.as_str()).collect()
+    }
+}
+
+/// Write a transcript where Claude Code would for a session started in `cwd`, `age` seconds old.
+fn transcript(e: &Env, cwd: &str, id: &str, title: &str, age: u64) {
+    let name: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let dir = e.dir.join("claude-home").join("projects").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = [
+        serde_json::json!({"type": "mode", "sessionId": id}),
+        serde_json::json!({"type": "user", "cwd": cwd, "message": {"role": "user", "content": title}}),
+        serde_json::json!({"type": "user", "cwd": e.dir.to_string_lossy(), "message": {"role": "user", "content": "after a cd"}}),
+    ];
+    let file = dir.join(format!("{id}.jsonl"));
+    std::fs::write(&file, rows.map(|r| r.to_string() + "\n").concat()).unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+}
+
+const ID_A: &str = "a1a1a1a1-0000-4000-8000-000000000001";
+const ID_B: &str = "b2b2b2b2-0000-4000-8000-000000000002";
+const ID_C: &str = "c3c3c3c3-0000-4000-8000-000000000003";
+
 #[test]
 fn identities_come_from_the_settings() {
     let e = setup("identity");
@@ -1188,6 +1290,130 @@ fn identities_come_from_the_settings() {
     let (code, v) = onelane(&e, &["wt", "create", "--session", "e1e10003"]);
     assert_eq!(code, 1);
     assert!(v["reason"].as_str().unwrap().contains("{sid}"), "{v}");
+}
+
+#[test]
+fn start_passes_every_argument_to_claude_exactly() {
+    let e = setup("exact");
+    let hard = ["", "say \"hi\" to 'them'", "two\nlines\r\nand a tab\t", "ends in a backslash\\", "a\\\"b \\\\\"c\"", "%PATH% $HOME `x` ^& | > <", "caf\u{e9} \u{1f980}", "  "];
+    let mut args = vec!["--full", "--model", "opus"];
+    args.extend_from_slice(&hard);
+    args.extend_from_slice(&["--", "--full", "-c", "--repo", "", "last \"one\"\n"]);
+    let r = start(&e, &args, &[], None);
+    assert_eq!(r.code, 7, "claude's exit code comes back");
+    assert!(r.out.contains("fake claude ran"), "claude writes to the same stdout: {:?}", r.out);
+    let got = r.args();
+    assert_eq!(got[0], "--session-id");
+    assert_eq!(got[1], r.env["ONELANE_CLAUDE_SESSION_ID"]);
+    assert_eq!(&got[2..], &args[1..], "everything but onelane's own --full, which stood before the --");
+}
+
+#[cfg(windows)]
+#[test]
+fn start_runs_the_program_behind_an_npm_launcher() {
+    let e = setup("shim");
+    let bin = fake_claude(&e);
+    let real = bin.join("node_modules").join("real.exe");
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::rename(bin.join("claude.exe"), &real).unwrap();
+    std::fs::write(bin.join("claude.cmd"), "@ECHO off\r\n\"%dp0%\\node_modules\\real.exe\"   %*\r\n").unwrap();
+    let dir = e.dir.join("other");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.to_str().unwrap();
+    let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
+    let (code, _) = run(&e, &e.main, &["start", "two\nlines \"quoted\""], &[("PATH", path.as_str()), ("FAKE_CLAUDE_OUT", out)], None);
+    assert_eq!(code, 7);
+    assert!(std::fs::read_to_string(dir.join("args")).unwrap().ends_with("\0two\nlines \"quoted\"\0"));
+}
+
+#[test]
+fn start_sets_the_configured_environment() {
+    let e = setup("envmap");
+    settings(&e, serde_json::json!({"env": {
+        "APP_WT": "{worktree}", "APP_MAIN": "{main}", "APP_IDS": "{sid}/{session_id}/{other}", "APP_ON": 1, "ONELANE_SESSION_ID": "not this"
+    }}));
+    let r = start(&e, &["--session-id", ID_A], &[], None);
+    assert_eq!(r.args(), ["--session-id", ID_A]);
+    assert_eq!(r.env["APP_WT"], plain(&e.root.join("a1a1a1a1")));
+    assert_eq!(r.env["APP_MAIN"], plain(&e.main));
+    assert_eq!(r.env["APP_IDS"], format!("a1a1a1a1/{ID_A}/{{other}}"));
+    assert_eq!(r.env["APP_ON"], "1");
+    assert_eq!(r.env["ONELANE_SESSION_ID"], "a1a1a1a1", "onelane's own variables win");
+    assert_eq!(plain(Path::new(&r.cwd)), plain(&e.root.join("a1a1a1a1")));
+
+    let r = start(&e, &["hi"], &[("ONELANE", "0")], None);
+    assert_eq!(r.args(), ["hi"]);
+    assert!(!r.env.contains_key("APP_WT"), "ONELANE=0 runs claude as without onelane");
+    assert_eq!(plain(Path::new(&r.cwd)), plain(&e.main));
+}
+
+#[test]
+fn a_session_is_resumed_in_the_folder_it_started_in() {
+    let e = setup("resume");
+    let (_, p1) = session(&e, "a1a1a1a1");
+    let wt = plain(&p1);
+    let main = plain(&e.main);
+    // B was branched off A with /branch: its transcript is in A's folder, under its own id.
+    transcript(&e, &main, ID_C, "from the main checkout", 50);
+    transcript(&e, &wt, ID_A, "the first session", 40);
+    transcript(&e, &wt, ID_B, "the branched session", 30);
+    // A folder beside the root whose name starts the same way belongs to something else.
+    transcript(&e, &format!("{}-other", plain(&e.root)), "d4d4d4d4-0000-4000-8000-000000000004", "not ours", 1);
+
+    // Nor does one that never says where it started, when no such worktree exists.
+    let stray = e.dir.join("claude-home").join("projects").join(plain(&e.root).replace(|c: char| !c.is_ascii_alphanumeric(), "-") + "-task");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("f6f6f6f6-0000-4000-8000-000000000006.jsonl"), "{}\n").unwrap();
+
+    let r = start(&e, &["--model", "opus", "-c", "go on"], &[], None);
+    assert_eq!(r.args(), ["--model", "opus", "--resume", ID_B, "go on"], "the newest session of this repository");
+    assert_eq!(plain(Path::new(&r.cwd)), wt, "it goes on in the folder its transcript is in");
+    assert_eq!(r.env["ONELANE_SESSION_ID"], "a1a1a1a1");
+    assert_eq!(r.env["ONELANE_CLAUDE_SESSION_ID"], ID_B);
+    assert!(!e.root.join("b2b2b2b2").exists(), "no empty worktree is made under the session's own id");
+
+    for args in [vec!["--resume", ID_A], vec!["-r", "a1a1a1a1"], vec!["-r", "First Session"]] {
+        let r = start(&e, &args, &[], None);
+        assert_eq!(r.args(), ["--resume", ID_A], "{args:?}");
+    }
+
+    // A session of the main checkout goes on there, outside onelane, whatever started this one.
+    let eq = format!("--resume={ID_C}");
+    let r = start(&e, &[&eq], &[("ONELANE", "1"), ("ONELANE_SESSION_WT", &wt), ("ONELANE_SESSION_ID", "a1a1a1a1")], None);
+    assert_eq!(r.args(), ["--resume", ID_C]);
+    assert_eq!(plain(Path::new(&r.cwd)), main);
+    assert!(!r.env.contains_key("ONELANE") && !r.env.contains_key("ONELANE_SESSION_WT"), "{:?}", r.env);
+
+    // The list: 1 is B, 2 is A, 3 is the main checkout.
+    let r = start(&e, &["-r"], &[], Some("2\n"));
+    assert_eq!(r.args(), ["--resume", ID_A]);
+    for (args, input) in [(vec!["-r"], ""), (vec!["-r"], "9\n"), (vec!["-r", "e5e5e5e5-0000-4000-8000-000000000005"], ""), (vec!["-r", "no such words"], "")] {
+        let r = start(&e, &args, &[], Some(input));
+        assert_eq!(r.code, 1, "{args:?}");
+        assert!(r.args.is_none(), "claude is not started: {args:?}");
+    }
+    let (_, rows) = onelane(&e, &["wt", "list"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1, "resuming made no other worktree: {rows}");
+}
+
+#[test]
+fn a_session_from_a_subfolder_or_a_removed_worktree_is_resumed() {
+    let e = setup("resumesub");
+    let (sid, p1) = session(&e, "a1a1a1a1");
+    let sub = p1.join("docs");
+    std::fs::create_dir_all(&sub).unwrap();
+    let cwd = plain(&sub);
+    transcript(&e, &cwd, ID_B, "started in docs", 5);
+    let r = start(&e, &["-c"], &[], None);
+    assert_eq!(plain(Path::new(&r.cwd)), cwd, "claude finds the session only from the same subfolder");
+    assert_eq!(r.env["ONELANE_SESSION_WT"], plain(&p1));
+
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    let r = start(&e, &["-c"], &[], None);
+    assert_eq!(r.args(), ["--resume", ID_B]);
+    assert_eq!(plain(Path::new(&r.cwd)), cwd, "the worktree is made again at the same path");
+    assert!(p1.join("a.txt").is_file());
 }
 
 #[test]
@@ -1243,4 +1469,22 @@ fn an_event_that_cannot_be_written_holds_nothing_up() {
         let (_, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
         assert_eq!(v["ok"], true, "{path}: {v}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_leaves_onelane_waiting_for_claude() {
+    let e = setup("ctrlc");
+    let r = std::thread::scope(|s| {
+        let t = s.spawn(|| start(&e, &["--session-id", ID_A], &[("FAKE_CLAUDE_MS", "3000")], None));
+        let meta = e.main.join(".git").join("onelane").join("worktrees").join("a1a1a1a1.json");
+        let t0 = Instant::now();
+        while !e.dir.read_dir().unwrap().flatten().any(|d| d.path().join("args").is_file()) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pid = serde_json::from_str::<Value>(&std::fs::read_to_string(meta).unwrap()).unwrap()["pid"].to_string();
+        assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
+        t.join().unwrap()
+    });
+    assert_eq!(r.code, 7, "onelane waited and passed claude's exit code on");
 }
