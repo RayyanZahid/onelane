@@ -11,6 +11,7 @@ mod lander;
 mod rules;
 mod secrets;
 mod sessions;
+mod spare;
 mod start;
 mod util;
 mod wt;
@@ -24,7 +25,8 @@ use util::*;
 const HELP: &str = "onelane: one git worktree per Claude Code session, and one lander that moves trunk
 
   onelane init                                   turn on per-worktree git config (once per repository)
-  onelane start [--full] [claude args...]        open a Claude Code session in its own worktree
+  onelane start [--full] [--spare | --no-spare] [claude args...]
+                                                 open a Claude Code session in its own worktree
   onelane start -c | -r [<id or words>]          go on with an earlier session, wherever it started
 
   onelane wt create --session <id> [--base <ref>] [--full] [--pid N] [--no-links]
@@ -32,6 +34,8 @@ const HELP: &str = "onelane: one git worktree per Claude Code session, and one l
   onelane wt list
   onelane wt sweep [--dry-run] [--idle-hours 24] [--submit-unlanded]
   onelane wt sync [--path <dir>]                 rebase a session worktree onto trunk
+  onelane wt spare fill [--after <seconds>]      keep one worktree ready for the next session
+  onelane wt spare take                          hand the ready worktree out
   onelane wt find \"<words>\" [--limit 20]         which session made a file, and where it is now
 
   onelane lander submit --session <id> [--ref <ref>] [--wait] [--timeout 300]
@@ -181,7 +185,20 @@ fn cmd_wt(argv: &[String]) -> Res<i32> {
             let q = a.pos.join(" ");
             Ok(out(&Value::Array(keep::find(&c, &q, a.num::<usize>("--limit")?.unwrap_or(20)))))
         }
-        _ => Err("usage: onelane wt create|remove|list|sweep|sync|find".to_string()),
+        "spare" => {
+            let a = Args::parse(rest, &["--after"], &[])?;
+            let after = a.num::<f64>("--after")?.unwrap_or(0.0);
+            let c = cfg_from(&a)?;
+            match a.pos.first().map(|x| x.as_str()) {
+                Some("take") => Ok(out(&spare::take(&c)?)),
+                Some("fill") => {
+                    sleep(after.min(86400.0));
+                    Ok(out(&spare::fill(&c)?))
+                }
+                _ => Err("usage: onelane wt spare take|fill [--after <seconds>]".to_string()),
+            }
+        }
+        _ => Err("usage: onelane wt create|remove|list|sweep|sync|spare|find".to_string()),
     }
 }
 

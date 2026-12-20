@@ -45,6 +45,7 @@ pub struct Cfg {
     /// The file events are appended to, and constant fields for every row.
     pub events: Option<String>,
     pub event_fields: serde_json::Map<String, Value>,
+    pub spare: bool,
 }
 
 fn strs(file: &Option<Value>, k: &str) -> Option<Vec<String>> {
@@ -199,6 +200,7 @@ impl Cfg {
             env: fmap(&file, "env"),
             events,
             event_fields: file.as_ref().and_then(|f| f.get("event_fields")).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
+            spare: fbool(&file, "spare").unwrap_or(false),
         })
     }
 

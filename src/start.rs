@@ -1,6 +1,6 @@
 //! `onelane start`: open a Claude Code session in its own worktree.
 //!
-//!   onelane start [--full] [--session <uuid>] [--repo <main>] [claude args...]
+//!   onelane start [--full] [--spare | --no-spare] [--session <uuid>] [--repo <main>] [claude args...]
 //!
 //! Creates or reuses `<root>/<sid8>`, sets ONELANE=1, ONELANE_SESSION_WT, ONELANE_MAIN,
 //! ONELANE_SESSION_ID and ONELANE_CLAUDE_SESSION_ID plus the `env` setting, and starts
@@ -16,8 +16,10 @@
 
 use crate::config::{Cfg, Over};
 use crate::sessions::{self, Found};
+use crate::spare;
 use crate::util::*;
 use crate::wt;
+use serde_json::Value;
 use std::process::Command;
 
 /// The program to run, and the arguments that go before the session's own.
@@ -171,6 +173,7 @@ pub fn start(argv: &[String]) -> i32 {
 
 fn open(argv: &[String]) -> Res<i32> {
     let mut full = false;
+    let mut want_spare: Option<bool> = None;
     let mut session: Option<String> = None;
     let mut repo: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
@@ -182,6 +185,8 @@ fn open(argv: &[String]) -> Res<i32> {
                 break;
             }
             "--full" => full = true,
+            "--spare" => want_spare = Some(true),
+            "--no-spare" => want_spare = Some(false),
             "--session" if i + 1 < argv.len() => {
                 i += 1;
                 session = Some(argv[i].clone());
@@ -230,6 +235,20 @@ fn open(argv: &[String]) -> Res<i32> {
     // With --fork-session, claude gives the copy the id in --session-id.
     let claude_sid = own_id.or(resumed);
 
+    let use_spare = want_spare.unwrap_or(c.spare) && session.is_none() && claude_sid.is_none() && !full;
+    let mut setup = Value::Null;
+    if use_spare {
+        match spare::take(&c) {
+            Ok(s) => {
+                session = s["session"].as_str().map(|x| x.to_string());
+                setup = s["setup"].clone();
+                if s["blocked"] == true {
+                    eprintln!("onelane: {}", s["why"].as_str().unwrap_or(""));
+                }
+            }
+            Err(e) => eprintln!("onelane: the spare worktree is not usable: {e}"),
+        }
+    }
     let session = session.or_else(|| claude_sid.clone()).unwrap_or_else(uuid4);
     let claude_sid = claude_sid.unwrap_or_else(|| session.clone());
 
@@ -268,10 +287,16 @@ fn open(argv: &[String]) -> Res<i32> {
     if let Some(p) = res["port"].as_u64() {
         own("ONELANE_PORT", &p.to_string());
     }
-    for s in res["setup"].as_array().into_iter().flatten() {
+    for s in res["setup"].as_array().or(setup.as_array()).into_iter().flatten() {
         if s["exit"].as_i64() != Some(0) {
             eprintln!("onelane: setup command `{}` exited {}:\n{}", s["cmd"].as_str().unwrap_or(""), s["exit"], s["output"].as_str().unwrap_or(""));
         }
+    }
+    if use_spare {
+        // The next spare, a little later, so its checkout does not slow this session's start.
+        let after = envs("ONELANE_SPARE_AFTER_S").unwrap_or_else(|| "120".to_string());
+        let args = ["wt", "spare", "fill", "--after", &after, "--repo", &c.main].map(|x| x.to_string());
+        let _ = spawn_detached(&args, &c.main);
     }
     Ok(run_claude(&cwd, &rest, &SESSION_VARS, &env))
 }

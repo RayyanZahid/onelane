@@ -218,7 +218,7 @@ pub fn init(c: &Cfg) -> Res<Value> {
 // ------------------------------------------------------------------ create
 
 /// Who commits in this worktree. Written per worktree, never into the shared config.
-fn set_identity(c: &Cfg, path: &str, sid: &str) -> Res<()> {
+pub fn set_identity(c: &Cfg, path: &str, sid: &str) -> Res<()> {
     git_must(path, &["config", "--worktree", "user.email", &c.email(sid)])?;
     git_must(path, &["config", "--worktree", "user.name", &c.name(sid)])?;
     Ok(())
@@ -370,7 +370,7 @@ pub fn copy_in(c: &Cfg, path: &str) -> Vec<String> {
 
 /// Run each `setup` command in the new worktree. A failure is reported, never fatal: the
 /// worktree is already usable, and the session can rerun the step itself.
-fn run_setup(c: &Cfg, path: &str, sid: &str, port: Option<u32>) -> Vec<Value> {
+pub fn run_setup(c: &Cfg, path: &str, sid: &str, port: Option<u32>) -> Vec<Value> {
     let mut out = Vec::new();
     for cmd in &c.setup {
         let env = [
@@ -490,7 +490,7 @@ fn branch_exists(c: &Cfg, branch: &str) -> bool {
 }
 
 /// Everything the rules need to know about one worktree.
-fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
+pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
     let exists = Path::new(path).is_dir();
     let mut clean = Answer::Unknown;
     if exists {
@@ -906,7 +906,11 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
     let mut removed: Vec<Value> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
     let t = now();
-    for (mut r, f) in rows(c)? {
+    // Read on both sides of the listing, so a spare that changes hands in between is still seen.
+    let mut spares = crate::spare::protected(c);
+    let all = rows(c)?;
+    spares.extend(crate::spare::protected(c));
+    for (mut r, f) in all {
         let sid = r["sid"].as_str().unwrap_or("").to_string();
         let path = r["path"].as_str().unwrap_or("").to_string();
         // With no pid recorded, how long it sat idle decides.
@@ -915,8 +919,9 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
             ts = mtime(&path);
         }
         let recent = ts.map_or(false, |x| t - x < idle_hours * 3600.0);
-        let why = match rules::sweep(r["alive"].as_bool(), recent, f) {
+        let why = match rules::sweep(spares.contains(&ckey(&path)), r["alive"].as_bool(), recent, f) {
             Sweep::Remove => None,
+            Sweep::Spare => Some("the spare worktree, kept ready for the next session".to_string()),
             Sweep::Live => Some("session alive".to_string()),
             Sweep::Recent => Some(format!("no pid; idle < {idle_hours}h")),
             Sweep::Dirty => {

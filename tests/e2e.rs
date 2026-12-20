@@ -980,7 +980,7 @@ fn findable(e: &Env, token: &str) -> bool {
 fn random_sessions_never_lose_work() {
     let seeds: u64 = std::env::var("ONELANE_FUZZ_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     let first: u64 = std::env::var("ONELANE_FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let (mut removed, mut landed, mut refused) = (0, 0, 0);
+    let (mut removed, mut landed, mut refused, mut spares) = (0, 0, 0, 0);
     for seed in first..first + seeds {
         let e = setup("random");
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1006,7 +1006,7 @@ fn random_sessions_never_lose_work() {
                 c.arg("-C").arg(dir).args(args).stdout(Stdio::null()).stderr(Stdio::null());
                 c.status().map(|s| s.success()).unwrap_or(false)
             };
-            let act = pick(16);
+            let act = pick(17);
             log.push(format!("{step}: {sid} action {act}"));
             match act {
                 0 | 1 | 2 => {
@@ -1063,8 +1063,31 @@ fn random_sessions_never_lose_work() {
                     let (code, _) = onelane(&e, &["wt", "remove", "--session", &sid]);
                     if code == 0 { removed += 1 } else { refused += 1 }
                 }
-                _ => {
+                12 => {
                     run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+                }
+                _ => {
+                    // Make the spare, sometimes leave work in it, and take it.
+                    let made = spare(&e, "fill");
+                    let at = made["path"].as_str().map(PathBuf::from);
+                    let how = pick(4);
+                    log.push(format!("  spare {made} {how}"));
+                    if let Some(at) = at {
+                        if how == 0 {
+                            std::fs::write(at.join(&file), "in the spare\n").unwrap();
+                            tokens.push(file);
+                        } else if how == 1 {
+                            commit(&at, &file, "in the spare\n", "work in the spare");
+                            tokens.push(file);
+                        }
+                    }
+                    if how != 3 {
+                        let got = spare(&e, "take");
+                        if got["session"].is_string() {
+                            assert_ready(&e, &got);
+                            spares += 1;
+                        }
+                    }
                 }
             }
             if !indented.is_empty() {
@@ -1082,9 +1105,9 @@ fn random_sessions_never_lose_work() {
             }
         }
     }
-    eprintln!("{seeds} seeds: {removed} removed, {landed} landed, {refused} refused");
+    eprintln!("{seeds} seeds: {removed} removed, {landed} landed, {refused} refused, {spares} spares taken");
     if seeds >= 6 {
-        assert!(removed > 0 && landed > 0 && refused > 0, "the run must reach removals, lands and refusals");
+        assert!(removed > 0 && landed > 0 && refused > 0 && spares > 0, "the run must reach removals, lands and refusals");
     }
 }
 
@@ -1416,6 +1439,140 @@ fn a_session_from_a_subfolder_or_a_removed_worktree_is_resumed() {
     assert!(p1.join("a.txt").is_file());
 }
 
+fn spare(e: &Env, what: &str) -> Value {
+    let cfg = e.dir.join("claude-home");
+    let (_, out) = run(e, &e.main, &["wt", "spare", what], &[("CLAUDE_CONFIG_DIR", cfg.to_str().unwrap())], None);
+    serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"))
+}
+
+fn assert_ready(e: &Env, v: &Value) -> PathBuf {
+    let path = PathBuf::from(v["path"].as_str().unwrap_or_else(|| panic!("no spare was handed out: {v}")));
+    assert_eq!(git(&path, &["status", "--porcelain"]), "", "{v}");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), git(&e.main, &["rev-parse", "main"]), "{v}");
+    path
+}
+
+#[test]
+fn a_spare_is_taken_once_and_is_at_trunk() {
+    let e = setup("spare");
+    std::fs::write(e.main.join(".gitignore"), ".venv\nout/\n.env\n.built-for\n").unwrap();
+    std::fs::write(e.main.join(".env"), "KEY=old\n").unwrap();
+    commit(&e.main, "x.txt", "x\n", "ignore .env");
+    settings(&e, serde_json::json!({"setup": ["git rev-parse HEAD > .built-for"]}));
+    assert!(spare(&e, "take")["session"].is_null(), "none yet");
+    let made = spare(&e, "fill");
+    assert!(made["made"].is_string(), "{made}");
+    assert_eq!(spare(&e, "fill")["why"], "there is one");
+
+    commit(&e.main, "later.txt", "landed later\n", "later");
+    std::fs::write(e.main.join(".env"), "KEY=new\n").unwrap();
+    let got: Vec<Value> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..4).map(|_| s.spawn(|| spare(&e, "take"))).collect();
+        all.into_iter().map(|t| t.join().unwrap()).filter(|v| v["session"].is_string()).collect()
+    });
+    assert_eq!(got.len(), 1, "two sessions never share one: {got:?}");
+    let path = assert_ready(&e, &got[0]);
+    assert!(path.join("later.txt").is_file());
+    assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "KEY=new\n", "the copied files are fresh");
+    let built = std::fs::read_to_string(path.join(".built-for")).unwrap();
+    assert_eq!(built.trim(), git(&path, &["rev-parse", "HEAD"]), "setup ran again for the new trunk");
+    let (_, v) = onelane(&e, &["wt", "create", "--session", got[0]["session"].as_str().unwrap()]);
+    assert_eq!(v["reused"], true, "{v}");
+}
+
+#[test]
+fn a_spare_that_holds_work_or_was_used_is_not_handed_out() {
+    let e = setup("sparework");
+    std::fs::write(e.main.join(".env"), "KEY=1\n").unwrap();
+    commit(&e.main, ".gitignore", ".venv\nout/\n.env\n", "ignore .env");
+    let path = |v: &Value| PathBuf::from(v["path"].as_str().unwrap());
+
+    let p = path(&spare(&e, "fill"));
+    std::fs::write(p.join("a.txt"), "somebody's edit\n").unwrap();
+    assert!(spare(&e, "take")["session"].is_null());
+    assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "somebody's edit\n", "and it is left as it is");
+
+    let p = path(&spare(&e, "fill"));
+    commit(&p, "w.txt", "work\n", "work on the spare");
+    assert!(spare(&e, "take")["session"].is_null());
+    assert!(p.join("w.txt").is_file());
+
+    let p = path(&spare(&e, "fill"));
+    std::fs::write(p.join(".env"), "KEY=edited by hand\n").unwrap();
+    assert!(spare(&e, "take")["session"].is_null());
+    assert_eq!(std::fs::read_to_string(p.join(".env")).unwrap(), "KEY=edited by hand\n");
+
+    let p = path(&spare(&e, "fill"));
+    git(&p, &["switch", "-q", "-c", "elsewhere"]);
+    assert!(spare(&e, "take")["session"].is_null());
+
+    let p = path(&spare(&e, "fill"));
+    transcript(&e, &plain(&p), ID_A, "a session opened in the spare by hand", 1);
+    assert!(spare(&e, "take")["session"].is_null());
+
+    let v = spare(&e, "fill");
+    let (code, r) = onelane(&e, &["wt", "remove", "--session", v["made"].as_str().unwrap()]);
+    assert_eq!(code, 0, "{r}");
+    assert!(spare(&e, "take")["session"].is_null());
+    assert_ready(&e, &{ spare(&e, "fill"); spare(&e, "take") });
+}
+
+#[test]
+fn a_spare_that_can_never_be_clean_is_made_once() {
+    let e = setup("spareblocked");
+    std::fs::write(e.main.join(".env"), "not ignored here\n").unwrap();
+    for _ in 0..2 {
+        let v = spare(&e, "fill");
+        assert_eq!(v["ok"], false, "{v}");
+        assert!(v["reason"].as_str().unwrap().contains(".env"), "it names the file to ignore: {v}");
+        assert!(spare(&e, "take")["session"].is_null());
+    }
+    let (_, rows) = onelane(&e, &["wt", "list"]);
+    assert_eq!(rows.as_array().unwrap().len(), 1, "one worktree, however often it is asked for: {rows}");
+}
+
+#[test]
+fn the_sweep_leaves_the_spare() {
+    let e = setup("sparesweep");
+    let sid = spare(&e, "fill")["made"].as_str().unwrap().to_string();
+    let sweep = || {
+        let (_, out) = run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+        serde_json::from_str::<Value>(out.trim()).unwrap()
+    };
+    let v = sweep();
+    assert_eq!(v["removed"], serde_json::json!([]), "{v}");
+    assert_eq!(v["kept"][0]["sid"], sid.as_str(), "{v}");
+    assert_ready(&e, &spare(&e, "take"));
+    let v = sweep();
+    assert_eq!(v["removed"][0]["sid"], sid.as_str(), "once taken it is a worktree like any other: {v}");
+}
+
+#[test]
+fn start_opens_the_spare_and_makes_the_next_one() {
+    let e = setup("sparestart");
+    let first = spare(&e, "fill")["made"].as_str().unwrap().to_string();
+    let now = [("ONELANE_SPARE_AFTER_S", "0")];
+    let r = start(&e, &["hi"], &now, None);
+    assert_ne!(r.env["ONELANE_SESSION_ID"], first, "off unless asked for");
+    let r = start(&e, &["--spare", "hi"], &now, None);
+    assert_eq!(r.env["ONELANE_SESSION_ID"], first);
+    assert_eq!(r.args(), ["--session-id", &r.env["ONELANE_CLAUDE_SESSION_ID"], "hi"]);
+    assert!(r.env["ONELANE_CLAUDE_SESSION_ID"].starts_with(&first));
+
+    let record = e.main.join(".git").join("onelane").join("spare.json");
+    let t0 = Instant::now();
+    while !record.is_file() && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let next: Value = serde_json::from_str(&std::fs::read_to_string(&record).expect("the next spare is made in the background")).unwrap();
+    assert_ne!(next["sid"], first.as_str());
+    settings(&e, serde_json::json!({"spare": true}));
+    let r = start(&e, &["--no-spare"], &now, None);
+    assert_ne!(r.env["ONELANE_SESSION_ID"], next["sid"].as_str().unwrap());
+    let r = start(&e, &[], &[("ONELANE_SPARE_AFTER_S", "3600")], None);
+    assert_eq!(r.env["ONELANE_SESSION_ID"], next["sid"].as_str().unwrap(), "the setting turns it on");
+}
+
 #[test]
 fn events_are_written_for_submit_land_bounce_open_and_remove() {
     let e = setup("events");
@@ -1487,4 +1644,15 @@ fn ctrl_c_leaves_onelane_waiting_for_claude() {
         t.join().unwrap()
     });
     assert_eq!(r.code, 7, "onelane waited and passed claude's exit code on");
+}
+
+#[test]
+fn a_spare_takes_new_copies_when_only_they_changed() {
+    let e = setup("sparecopies");
+    commit(&e.main, ".gitignore", ".venv\nout/\n.env\n", "ignore .env");
+    std::fs::write(e.main.join(".env"), "KEY=old\n").unwrap();
+    assert!(spare(&e, "fill")["made"].is_string());
+    std::fs::write(e.main.join(".env"), "KEY=newer\n").unwrap();
+    let path = assert_ready(&e, &spare(&e, "take"));
+    assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "KEY=newer\n");
 }
