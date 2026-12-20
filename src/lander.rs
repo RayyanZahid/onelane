@@ -19,6 +19,7 @@ use crate::secrets;
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::io::Write;
 
 const MAX_CAS_TRIES: usize = 3;
 
@@ -47,6 +48,12 @@ fn f(e: &Value, k: &str) -> f64 {
 
 fn u(e: &Value, k: &str) -> u64 {
     e.get(k).and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+/// The gate commands an entry was submitted with.
+fn gates_of(e: &Value) -> Vec<String> {
+    let list = e.get("gate_cmds").and_then(|v| v.as_array());
+    list.into_iter().flatten().filter_map(|x| x.as_str().map(|t| t.to_string())).collect()
 }
 
 fn round3(x: f64) -> f64 {
@@ -115,6 +122,29 @@ impl<'a> Lander<'a> {
         pj(&self.state, "lander.lock")
     }
 
+    /// Did a merge that a dead lander started end? Two at once would leave the main checkout with files
+    /// of both. Waits up to 30 seconds. The caller holds the lander lock, so the mark is not its own.
+    fn merge_ended(&self) -> bool {
+        let t0 = now();
+        loop {
+            let mark = read_json(&self.merge_mark());
+            let (pid, age) = mark.as_ref().map_or((0, 0.0), |m| (u(m, "pid") as u32, now() - f(m, "started")));
+            // Pid 0: the lander died while it started git, and nobody knows the number.
+            let running = if pid == 0 { age < 10.0 } else { pid_alive(pid) };
+            if rules::may_merge(mark.is_some(), running, age > 300.0) {
+                return true;
+            }
+            if now() - t0 > 30.0 {
+                return false;
+            }
+            sleep(0.1);
+        }
+    }
+
+    fn merge_mark(&self) -> String {
+        pj(&self.state, "merge.json")
+    }
+
     fn daemon_alive(&self) -> bool {
         match read_json(&pj(&self.state, "daemon.json")) {
             Some(d) => pid_alive(u(&d, "pid") as u32),
@@ -131,10 +161,20 @@ impl<'a> Lander<'a> {
         write_json_atomic(&self.entry_path(&s(e, "session"), u(e, "n")), e)
     }
 
+    /// An entry file that stays empty is left by a submit that died. Reading it again would not help.
+    fn read_entry(&self, sid: &str, n: u64) -> Option<Value> {
+        let p = self.entry_path(sid, n);
+        let empty = std::fs::metadata(&p).map_or(false, |m| m.len() == 0);
+        if empty && mtime(&p).map_or(false, |t| now() - t > 5.0) {
+            return None;
+        }
+        read_json(&p).filter(|v| v.is_object())
+    }
+
     fn load(&self, entry_id: &str) -> Option<Value> {
         let (sid, n) = entry_id.rsplit_once('/')?;
         let n: u64 = n.parse().ok()?;
-        read_json(&self.entry_path(sid, n)).filter(|v| v.is_object())
+        self.read_entry(sid, n)
     }
 
     fn entry_numbers(&self, sid: &str) -> Vec<u64> {
@@ -152,11 +192,7 @@ impl<'a> Lander<'a> {
         let mut out = Vec::new();
         for sd in sids {
             for n in self.entry_numbers(&sd) {
-                if let Some(e) = read_json(&self.entry_path(&sd, n)) {
-                    if e.is_object() {
-                        out.push(e);
-                    }
-                }
+                out.extend(self.read_entry(&sd, n));
             }
         }
         out.sort_by_key(|e| (u(e, "seq"), u(e, "n")));
@@ -169,7 +205,11 @@ impl<'a> Lander<'a> {
         let mut n = self.entry_numbers(sid).into_iter().max().unwrap_or(0) + 1;
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(self.entry_path(sid, n)) {
-                Ok(_) => break,
+                Ok(mut f) => {
+                    // Not queued until its wip ref exists.
+                    let _ = f.write_all(json!({"entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "head": head, "state": "preparing"}).to_string().as_bytes());
+                    break;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
                 Err(e) => return Err(e.to_string()),
             }
@@ -189,6 +229,7 @@ impl<'a> Lander<'a> {
         let branch = rf.filter(|r| !r.starts_with("wip/") && self.rev(&format!("refs/heads/{r}")).is_some());
         let e = json!({
             "entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "ref": wip, "head": head, "branch": branch,
+            "gate_cmds": self.c.given_gates,
             "seq": now_ns(), "t_submit": now(), "state": "queued", "tries": 0, "next_try_at": 0.0,
         });
         self.save(&e)?;
@@ -217,8 +258,8 @@ impl<'a> Lander<'a> {
             }
         };
         for e in self.entries(Some(&sid)) {
-            // idempotent: the same head is already queued
-            if s(&e, "state") == "queued" && s(&e, "head") == head {
+            // idempotent: the same head is already queued, with the same gates
+            if s(&e, "state") == "queued" && s(&e, "head") == head && gates_of(&e) == self.c.given_gates {
                 return self.finish_submit(e, wait, timeout, lock_wait, t0);
             }
         }
@@ -229,8 +270,10 @@ impl<'a> Lander<'a> {
         self.event("git.submit", &e, now() - t0, &head, None, None, json!({"entry_id": e["entry_id"], "ref": e["ref"]}));
         if let Some(trunk) = self.rev(&self.c.trunk_ref()) {
             if self.is_ancestor(&head, &trunk) {
-                self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
-                self.del_wip(&e);
+                let (_, saved) = self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
+                if rules::may_drop_wip(Answer::Yes, saved) {
+                    self.del_wip(&e);
+                }
             }
         }
         self.finish_submit(e, wait, timeout, lock_wait, t0)
@@ -249,8 +292,9 @@ impl<'a> Lander<'a> {
             if is_terminal(&cur) {
                 break;
             }
-            if !self.stopped() && !self.daemon_alive() {
-                // No daemon holds the queue, so drain it here.
+            if !self.stopped() {
+                // A running daemon holds the lock. When nobody does, drain the queue here. The pid in
+                // daemon.json alone proves nothing: the daemon may be dead and its number reused.
                 if let Some(lk) = Lock::acquire(&self.lock_path()) {
                     self.drain_once();
                     drop(lk);
@@ -258,6 +302,8 @@ impl<'a> Lander<'a> {
                     if is_terminal(&cur) || !wait {
                         break;
                     }
+                } else if !wait && self.daemon_alive() {
+                    break;
                 }
             } else if !wait {
                 break;
@@ -324,6 +370,10 @@ impl<'a> Lander<'a> {
             // The file can break while a lander runs, and then its gates are not known any more.
             if let Err(why) = crate::config::settings(&self.c.main) {
                 done.extend(hold("settings_broken", why));
+                break;
+            }
+            if !self.merge_ended() {
+                done.extend(hold("waiting_for_merge", "a git merge that an earlier lander started is still running in the main checkout".to_string()));
                 break;
             }
             // Another program may move the same trunk. Its lock is held from reading trunk to the
@@ -447,7 +497,8 @@ impl<'a> Lander<'a> {
 
     // --- gates -------------------------------------------------------------------------
     /// Conflict markers, then the credential check on added lines, then each gate command.
-    fn run_gates(&self, base: &str, cand: &str) -> Res<(bool, String)> {
+    /// `cmds`: the gate commands of the settings and of the submissions in the candidate.
+    fn run_gates(&self, base: &str, cand: &str, cmds: &[String]) -> Res<(bool, String)> {
         let listed = self.go(&["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "--diff-filter=d", base, cand])?;
         let changed: Vec<String> = listed.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
 
@@ -499,14 +550,15 @@ impl<'a> Lander<'a> {
             return Ok((false, why));
         }
 
-        if self.c.gate_cmds.is_empty() {
+        if cmds.is_empty() {
             return Ok((true, String::new()));
         }
         // The main checkout still holds the old trunk, so a test run there tests code that already
         // passed. Check the candidate out into its own worktree and run the gate commands there.
         let dir = if self.c.gate_on_candidate { self.gate_tree(cand)? } else { self.c.main.clone() };
-        let mut verdict = (true, String::new());
-        for cmd in &self.c.gate_cmds {
+        let mut why = String::new();
+        let mut passed = 0;
+        for cmd in cmds {
             let env = [
                 ("ONELANE_GIT_DIR", self.c.common.clone()),
                 ("ONELANE_MAIN", self.c.main.clone()),
@@ -517,14 +569,15 @@ impl<'a> Lander<'a> {
             ];
             let (code, out) = shell(cmd, &env, &dir, 600.0);
             if code != 0 {
-                verdict = (false, format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000)));
+                why = format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000));
                 break;
             }
+            passed += 1;
         }
         if self.c.gate_on_candidate {
             self.drop_gate_tree(&dir);
         }
-        Ok(verdict)
+        Ok((rules::gates_passed(cmds.len(), passed), why))
     }
 
     /// Two sessions that each add migration 0004 under different names merge with no conflict,
@@ -576,11 +629,17 @@ impl<'a> Lander<'a> {
     /// Check `cand` out, detached, into a fresh gate worktree with the same dependency links a
     /// session gets. A leftover from a crashed land is removed first.
     fn gate_tree(&self, cand: &str) -> Res<String> {
-        let dir = self.gate_dir();
-        self.drop_gate_tree(&dir);
-        if std::fs::symlink_metadata(&dir).is_ok() {
-            return Err(format!("the gate worktree {dir} is left from an earlier land and could not be removed"));
-        }
+        // On Windows a process that an earlier gate left behind holds its folder, so there can be a few.
+        let free = (1..10)
+            .map(|n| if n == 1 { self.gate_dir() } else { format!("{}{n}", self.gate_dir()) })
+            .filter(|d| {
+                self.drop_gate_tree(d);
+                std::fs::symlink_metadata(d).is_err()
+            })
+            .collect::<Vec<_>>();
+        let dir = free.first().cloned().ok_or_else(|| {
+            format!("the gate worktrees at {} are left from earlier lands and could not be removed", self.gate_dir())
+        })?;
         let main = &self.c.main;
         let admin = crate::wt::admin_lock(self.c)?;
         git_must(main, &["worktree", "add", "-q", "--no-checkout", "--detach", &dir, cand])?;
@@ -628,12 +687,19 @@ impl<'a> Lander<'a> {
             return ("moved", Vec::new(), String::new());
         }
         // LC_ALL=C keeps git's messages in English, because the refusal is read below.
+        // The merge can outlive this process, so leave a mark for the next lander.
+        let mark = |pid: u32| {
+            let _ = write_json_atomic(&self.merge_mark(), &json!({"pid": pid, "started": now()}));
+        };
+        mark(0);
         let p = git(
             &["merge", "--ff-only", "--no-autostash", "--no-stat", "-q", new],
-            &G { cwd: Some(&self.c.main), env: vec![("LC_ALL", "C".to_string())], ..Default::default() },
+            &G { cwd: Some(&self.c.main), env: vec![("LC_ALL", "C".to_string())], started: Some(&mark), ..Default::default() },
         );
+        let _ = std::fs::remove_file(self.merge_mark());
         let err = p.both();
-        if p.ok() && self.rev(&self.c.trunk_ref()).as_deref() == Some(new) {
+        // git moves trunk last, so trunk says whether it landed, whatever git said about itself.
+        if self.is_ancestor(new, &self.c.trunk_ref()) {
             return ("ok", Vec::new(), String::new());
         }
         if err.contains("would be overwritten") {
@@ -805,9 +871,18 @@ impl<'a> Lander<'a> {
             let mut members: Vec<(Value, String, Vec<String>)> = Vec::new();
             for e in &group {
                 let head = s(e, "head");
-                if self.rev(&head).is_none() {
+                let exists = match self.g(&["cat-file", "-e", &head]).code {
+                    0 => Answer::Yes,
+                    1 => Answer::No,
+                    _ => Answer::Unknown,
+                };
+                if rules::may_say_gone(exists) {
+                    // `bounce` records it as landed when trunk holds it under another id.
                     results.push(self.bounce(e, "ref_gone", Vec::new(), "submitted commit no longer exists", t_start, 0.0));
                     continue;
+                }
+                if exists == Answer::Unknown {
+                    return Err("git could not say whether the submitted commit exists".to_string());
                 }
                 if self.is_ancestor(&head, &tip) {
                     members.push((e.clone(), tip.clone(), Vec::new()));
@@ -875,7 +950,13 @@ impl<'a> Lander<'a> {
                 return Ok(results);
             }
             let tg = now();
-            let (ok, why) = self.run_gates(&old, &tip)?;
+            let mut cmds = self.c.gate_cmds.clone();
+            for cmd in members.iter().flat_map(|(e, _, _)| gates_of(e)) {
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            }
+            let (ok, why) = self.run_gates(&old, &tip, &cmds)?;
             let gate_s = now() - tg;
             if !ok {
                 if members.len() > 1 {
@@ -936,7 +1017,8 @@ impl<'a> Lander<'a> {
         let _ = self.g(&["update-ref", "-d", &format!("refs/heads/{}", s(e, "ref")), &s(e, "head")]);
     }
 
-    fn terminal(&self, e: &Value, state: &str, extra: Value) -> Value {
+    /// Returns the entry, and whether it is saved.
+    fn terminal(&self, e: &Value, state: &str, extra: Value) -> (Value, bool) {
         let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
         if let Some(o) = cur.as_object_mut() {
             // Why it had to wait says nothing about how it ended.
@@ -951,13 +1033,13 @@ impl<'a> Lander<'a> {
             o.insert("t_end".to_string(), json!(now()));
             o.remove("next_try_at");
         }
-        let _ = self.save(&cur);
+        let saved = self.save(&cur).is_ok();
         let mut row = serde_json::Map::new();
         for k in ["entry_id", "state", "reason", "sha", "t_submit", "t_start", "t_end", "gate_s", "batch_size", "tries"] {
             row.insert(k.to_string(), cur.get(k).cloned().unwrap_or(Value::Null));
         }
         append_line(&pj(&self.state, "timings.jsonl"), &Value::Object(row).to_string());
-        cur
+        (cur, saved)
     }
 
     fn landed(&self, e: &Value, sha: &str, files: Vec<String>, t_start: f64, gate_s: f64, batch_size: usize, note: Option<&str>) -> Value {
@@ -970,8 +1052,10 @@ impl<'a> Lander<'a> {
         if !crate::rules::may_record_landed(on_trunk) {
             return self.defer(e, "internal", Vec::new(), &format!("{sha} is not on {} after the land", self.c.trunk));
         }
-        let r = self.terminal(e, "landed", extra);
-        self.del_wip(e);
+        let (r, saved) = self.terminal(e, "landed", extra);
+        if rules::may_drop_wip(on_trunk, saved) {
+            self.del_wip(e);
+        }
         self.resolve_bounce(e);
         let waited = t_start - f(e, "t_submit");
         self.event("git.land", e, f(&r, "t_end") - f(e, "t_submit"), sha, Some(n_files), None,
@@ -985,14 +1069,18 @@ impl<'a> Lander<'a> {
 
     fn bounce(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str, t_start: f64, gate_s: f64) -> Value {
         let sid = s(e, "session");
+        let head = s(e, "head");
+        let on_trunk = match crate::wt::recorded(self.c, &head) {
+            Answer::Yes => Answer::Yes,
+            _ => crate::wt::landed_commit(self.c, &head),
+        };
+        if on_trunk == Answer::Yes {
+            if let Some(trunk) = self.rev(&self.c.trunk_ref()).filter(|t| self.is_ancestor(t, &self.c.trunk_ref())) {
+                return self.landed(e, &trunk, Vec::new(), t_start, gate_s, 1, Some("already on trunk"));
+            }
+        }
         let fix = self.bounce_fix(&sid, reason, &s(e, "rewrote"));
         let bfile = self.bounce_file(&sid);
-        let r = self.terminal(
-            e,
-            "bounced",
-            json!({"reason": reason, "files": files, "detail": detail, "fix": fix, "bounce_file": bfile,
-                   "t_start": t_start, "gate_s": round3(gate_s)}),
-        );
         let mut hist: Vec<Value> = read_json(&bfile)
             .and_then(|rec| rec.get("history").and_then(|h| h.as_array().cloned()))
             .unwrap_or_default();
@@ -1006,7 +1094,23 @@ impl<'a> Lander<'a> {
         hist.push(latest.clone());
         let mut rec = latest;
         rec["history"] = Value::Array(hist);
-        let _ = write_json_atomic(&bfile, &rec);
+        let told = write_json_atomic(&bfile, &rec);
+        if !rules::may_bounce(on_trunk, told.is_ok()) {
+            let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+            cur["reason"] = json!(reason);
+            cur["files"] = json!(files);
+            cur["detail"] = json!(format!("{detail} (the notice for the session could not be written to {bfile}, so this is tried again: {})",
+                told.err().unwrap_or_default()));
+            cur["next_try_at"] = json!(now() + (self.c.retry_base_s * 4.0).min(self.c.retry_cap_s));
+            let _ = self.save(&cur);
+            return cur;
+        }
+        let (r, _) = self.terminal(
+            e,
+            "bounced",
+            json!({"reason": reason, "files": files, "detail": detail, "fix": fix, "bounce_file": bfile,
+                   "t_start": t_start, "gate_s": round3(gate_s)}),
+        );
         let waited = t_start - f(e, "t_submit");
         self.event("git.bounce", e, f(&r, "t_end") - f(e, "t_submit"), &s(e, "head"), Some(files.len()), Some(reason),
             json!({"queue_wait_s": round3(waited), "gate_s": round3(gate_s), "batch_size": 1, "entry_id": e["entry_id"]}));

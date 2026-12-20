@@ -683,6 +683,20 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
             return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("nested worktree {ipath}: {why}")}));
         }
     }
+    // Keep what the session and its subagents made before anything is deleted.
+    let is_dir = Path::new(&path).is_dir();
+    let (kept_name, wt_root) = keep::place(c, &path, &sid);
+    let mut kept: Option<Value> = None;
+    let keeps = is_dir && envs("ONELANE_NO_KEEP").as_deref() != Some("1");
+    if keeps {
+        let inside: Vec<&str> = inner.iter().map(|x| x.0.as_str()).collect();
+        match keep::keep_ignored(&path, &inside, &sid, &kept_name, &wt_root) {
+            Ok(k) => kept = Some(k),
+            Err(e) => {
+                return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("keep failed, nothing deleted: {e}")}));
+            }
+        }
+    }
     let mut nested_removed: Vec<String> = Vec::new();
     for (ipath, _, ibranch, _) in &inner {
         let links = find_dir_links(ipath);
@@ -711,24 +725,14 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         nested_removed.push(ipath.clone());
     }
 
-    // Keep what the session made before anything is deleted.
-    let is_dir = Path::new(&path).is_dir();
-    let wt_root = parent(&path);
-    let mut kept: Option<Value> = None;
     let mut recorded = false;
-    if is_dir && envs("ONELANE_NO_KEEP").as_deref() != Some("1") {
-        match keep::keep_ignored(&path, &sid, &wt_root) {
-            Ok(k) => kept = Some(k),
-            Err(e) => {
-                return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("keep failed, nothing deleted: {e}")}));
-            }
-        }
+    if keeps {
         // The record is a finding aid. Never block a removal on it.
         recorded = keep::record(c, &sid, &path, Some(&branch), kept.as_ref(), meta["claude_session_id"].as_str()).is_ok();
         let _ = keep::prune_kept(&wt_root, 30.0);
     }
 
-    // The copy above can take a while. Look again, so an edit or a commit made meanwhile is seen.
+    // The copy and the record can take a while. Look again, so an edit or a commit made meanwhile is seen.
     // Everything slow comes before that look, so an edit has little time to slip in after it.
     let links = if is_dir { find_dir_links(&path) } else { Vec::new() };
     let mut rescued: Option<String> = None;

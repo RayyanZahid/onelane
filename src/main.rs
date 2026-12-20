@@ -116,6 +116,7 @@ impl Args {
 fn cfg_from(a: &Args) -> Res<Cfg> {
     let mut c = Cfg::load(&Over { repo: a.v("--repo"), root: a.v("--root"), trunk: a.v("--trunk") })?;
     c.gate_cmds.extend(a.all("--gate-cmd"));
+    c.given_gates.extend(a.all("--gate-cmd"));
     if let Some(n) = a.num::<u32>("--max-tries")? {
         c.max_tries = n;
     }

@@ -44,6 +44,12 @@ BREAKS = {
     "unreadable-settings-absent": ("Answer::Unknown => Settings::Broken,", "Answer::Unknown => Settings::Absent,"),
     "broken-settings-good": ("        } else {\n            Settings::Broken\n        },", "        } else {\n            Settings::Good\n        },"),
     "one-retry-too-many": ("max_tries - tries_so_far > 1", "max_tries - tries_so_far >= 1"),
+    "hiccup-says-gone": ("    match exists {\n        Answer::No => true,\n        _ => false,", "    match exists {\n        Answer::Yes => false,\n        _ => true,"),
+    "landed-entry-bounced": ("        Answer::Yes => false,\n        _ => told,", "        _ => told,"),
+    "bounce-nobody-hears": ("        Answer::Yes => false,\n        _ => told,", "        Answer::Yes => false,\n        _ => true,"),
+    "wip-dropped-unsaved": ("Answer::Yes => saved,", "Answer::Yes => true,"),
+    "gate-skipped": ("    passed >= due\n}", "    passed >= 0\n}"),
+    "two-merges-at-once": ("!marked || !running || old", "!marked || running || old"),
     "landed-without-proof": ("match on_trunk {\n        Answer::Yes => true,\n        _ => false,", "match on_trunk {\n        Answer::Yes => true,\n        _ => true,"),
 }
 
