@@ -2232,6 +2232,7 @@ fn a_change_that_is_already_on_trunk_counts_as_landed() {
     assert_eq!(onelane(&e, &["wt", "remove", "--session", &s2]).0, 0);
 
     // The session took a file out of its landed commit, and somebody else took it out of trunk.
+    let e = setup("sameamend");
     let (sid, _, _) = land_then_amend(&e, "fb000007", true);
     git(&e.main, &["rm", "-q", "unwanted.txt"]);
     git(&e.main, &["commit", "-q", "-m", "take the file out"]);
