@@ -2301,3 +2301,52 @@ fn a_rewrite_is_judged_by_branch() {
     let v = land("agent-a1", "worktree-agent-a1");
     assert_eq!(v["reason"], "rewritten", "{v}");
 }
+
+#[test]
+fn a_gate_command_gets_a_long_list_of_files() {
+    let e = setup("manyfiles");
+    let (sid, path) = session(&e, "e9e90001");
+    let long = "n".repeat(120);
+    for i in 0..1200 {
+        std::fs::write(path.join(format!("{long}{i}.txt")), "x\n").unwrap();
+    }
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "many files"]);
+    // `git grep -c` on the list the gate was given: it passes only when the last name is in there.
+    let gate = if cfg!(windows) {
+        format!("findstr /c:\"{long}1199.txt\" \"%ONELANE_CHANGED_FILES_PATH%\"")
+    } else {
+        format!("grep -q {long}1199.txt \"$ONELANE_CHANGED_FILES_PATH\"")
+    };
+    let (_, v) = submit(&e, &sid, &["--gate-cmd", &gate]);
+    assert_eq!(v["state"], "landed", "{}", v["detail"]);
+}
+
+#[test]
+fn a_submission_never_takes_over_a_wip_ref_that_holds_another_commit() {
+    let e = setup("wipref");
+    let (sid, path) = session(&e, "eaea0001");
+    commit(&path, "b.txt", "first\n", "first");
+    let first = git(&path, &["rev-parse", "HEAD"]);
+    git(&path, &["update-ref", &format!("refs/heads/wip/{sid}/1"), &first]);
+    git(&path, &["reset", "-q", "--hard", "main"]);
+    commit(&path, "c.txt", "second\n", "second");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert_eq!(git(&e.main, &["rev-parse", &format!("wip/{sid}/1")]), first, "the first commit keeps its name");
+}
+
+#[test]
+fn node_modules_skip_names_folders_that_are_not_searched() {
+    let e = setup("nmskip");
+    commit(&e.main, ".gitignore", "node_modules\nout/\n.venv\n", "ignore node_modules");
+    for dir in ["app", "archive"] {
+        std::fs::create_dir_all(e.main.join(dir).join("node_modules")).unwrap();
+        std::fs::write(e.main.join(dir).join("node_modules").join("x.js"), "x\n").unwrap();
+        commit(&e.main, &format!("{dir}/package.json"), "{}\n", "a package");
+    }
+    settings(&e, serde_json::json!({"node_modules_skip": ["archive"]}));
+    let (_, path) = session(&e, "ebeb0001");
+    assert!(path.join("app").join("node_modules").join("x.js").is_file());
+    assert!(!path.join("archive").join("node_modules").exists());
+}

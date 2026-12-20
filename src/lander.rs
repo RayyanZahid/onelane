@@ -167,7 +167,14 @@ impl<'a> Lander<'a> {
         let d = pj(&self.entries_dir, sid);
         std::fs::create_dir_all(&d).map_err(es)?;
         let mut n = self.entry_numbers(sid).into_iter().max().unwrap_or(0) + 1;
+        let named = rf.map_or(false, |r| r.starts_with("wip/"));
         loop {
+            // The hooks number their wip refs too. One that holds another commit is left alone,
+            // because it can be the only name that commit has.
+            if !named && self.rev(&format!("refs/heads/wip/{sid}/{n}")).map_or(false, |h| h != head) {
+                n += 1;
+                continue;
+            }
             match std::fs::OpenOptions::new().write(true).create_new(true).open(self.entry_path(sid, n)) {
                 Ok(_) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
@@ -505,6 +512,12 @@ impl<'a> Lander<'a> {
         // The main checkout still holds the old trunk, so a test run there tests code that already
         // passed. Check the candidate out into its own worktree and run the gate commands there.
         let dir = if self.c.gate_on_candidate { self.gate_tree(cand)? } else { self.c.main.clone() };
+        let list = changed.join("\n");
+        let list_path = pj(&self.state, "changed-files.txt");
+        std::fs::write(&list_path, format!("{list}\n")).map_err(es)?;
+        // One variable holds 32,767 characters on Windows and 128 KB on Linux, and a longer one stops
+        // the command from starting. This text is no file name, so a command that needs the list fails.
+        let list = if list.len() > 30_000 { "(too many to list here: read the file at ONELANE_CHANGED_FILES_PATH)".to_string() } else { list };
         let mut verdict = (true, String::new());
         for cmd in &self.c.gate_cmds {
             let env = [
@@ -513,7 +526,8 @@ impl<'a> Lander<'a> {
                 ("ONELANE_GATE_DIR", dir.clone()),
                 ("ONELANE_BASE", base.to_string()),
                 ("ONELANE_CANDIDATE", cand.to_string()),
-                ("ONELANE_CHANGED_FILES", changed.join("\n")),
+                ("ONELANE_CHANGED_FILES", list.clone()),
+                ("ONELANE_CHANGED_FILES_PATH", list_path.clone()),
             ];
             let (code, out) = shell(cmd, &env, &dir, 600.0);
             if code != 0 {

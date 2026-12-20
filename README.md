@@ -309,7 +309,9 @@ The sequence check is for numbered files such as database migrations. Two sessio
 
 A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, gives it the same links and copies a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
 
-Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
+Each gate command receives `ONELANE_GATE_DIR` (the folder it runs in), `ONELANE_BASE`, `ONELANE_CANDIDATE`, `ONELANE_CHANGED_FILES`, `ONELANE_CHANGED_FILES_PATH`, `ONELANE_GIT_DIR` and `ONELANE_MAIN`.
+
+`ONELANE_CHANGED_FILES` holds one path per line. An environment variable has a size limit, so above 30,000 characters it holds a sentence that points to the file instead. The file at `ONELANE_CHANGED_FILES_PATH` always holds the full list.
 
 Before version 0.4, gate commands ran in the main checkout, which still holds the old trunk. A test gate there tested code that had already passed, so a change that broke the tests could land. If you wrote gate commands for 0.3 that check out `$ONELANE_CANDIDATE` themselves, they still work. Set `"gate_on_candidate": false` only if a command must run in the main checkout.
 
@@ -348,6 +350,7 @@ onelane works with no settings. To change a default, add `.onelane.json` to the 
 | `gate_cmds` | none | shell commands that must pass before a land |
 | `gate_on_candidate` | true | run gate commands in a checkout of the candidate (false runs them in the main checkout) |
 | `secret_scan` | true | run the credential check |
+| `node_modules_skip` | none | names of folders not searched for `node_modules` |
 | `extra_lock` | none | a lock file another program holds while it moves trunk; a relative path is inside the main checkout |
 | `session_email` | your address with `+{sid}` added | the author address of a session's commits; it must contain `{sid}` |
 | `session_name` | `<your name> (claude {sid})` | the author name of a session's commits |
@@ -476,6 +479,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `worktrees/<session>.json` | what onelane knows about each worktree |
 | `ports.json` | which session holds which block of ports |
 | `spare.json`, `spare.lock` | the spare worktree, and the lock held while one is made |
+| `changed-files.txt` | the files of the last submission that reached a gate command |
 | `worktree.lock` | held while git adds or removes a worktree |
 | `timings.jsonl` | one line per finished submission |
 | `made.jsonl` | what each removed session committed and kept |

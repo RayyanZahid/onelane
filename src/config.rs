@@ -47,6 +47,7 @@ pub struct Cfg {
     pub events: Option<String>,
     pub event_fields: serde_json::Map<String, Value>,
     pub spare: bool,
+    pub node_modules_skip: Vec<String>,
     /// A lock file another program holds while it moves trunk. The lander takes it for each land.
     pub extra_lock: Option<String>,
 }
@@ -267,6 +268,7 @@ impl Cfg {
             events,
             event_fields: file.as_ref().and_then(|f| f.get("event_fields")).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
             spare: fbool(&file, "spare").unwrap_or(false),
+            node_modules_skip: strs(&file, "node_modules_skip").unwrap_or_default(),
             extra_lock,
         })
     }

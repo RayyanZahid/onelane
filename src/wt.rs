@@ -132,6 +132,10 @@ fn walk_node_modules(c: &Cfg, dir: &str, rel: &str, depth: usize, sparse: bool, 
             out.push(child_rel);
             continue;
         }
+        // A folder that is linked whole brings its own node_modules along.
+        if c.node_modules_skip.contains(&name) || c.dir_links.contains(&child_rel) {
+            continue;
+        }
         if WALK_SKIP.contains(&name.as_str()) || depth >= 6 || is_link(&full) {
             continue;
         }
