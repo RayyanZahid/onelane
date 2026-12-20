@@ -2367,3 +2367,66 @@ fn a_main_checkout_session_resumed_from_inside_a_session_drops_its_environment()
     let r = start(&e, &["-c"], &[("APP_ON", "mine")], None);
     assert_eq!(r.env["APP_ON"], "mine");
 }
+
+/// The next spare waits this long in the background, and the caller must not wait with it.
+#[cfg(windows)]
+const FILL_DELAY_S: &str = "45";
+
+#[cfg(windows)]
+fn start_with_spare(e: &Env, mut c: Command) -> Command {
+    assert!(spare(e, "fill")["made"].is_string());
+    let path = std::env::join_paths(std::iter::once(fake_claude(e)).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    for k in ["ONELANE", "ONELANE_MAIN", "ONELANE_SESSION_WT", "ONELANE_TRUNK"] {
+        c.env_remove(k);
+    }
+    c.current_dir(&e.main).stdin(Stdio::null()).env("PATH", path).env("FAKE_CLAUDE_OUT", &e.dir).env("CLAUDE_CONFIG_DIR", e.dir.join("claude-home"));
+    c.env("ONELANE_ROOT", &e.root).env("ONELANE_KEPT", &e.kept).env("ONELANE_SPARE_AFTER_S", FILL_DELAY_S);
+    c
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shell_pipeline_does_not_wait_for_the_background_worker() {
+    let e = setup("pipeline");
+    let libexec = git(&e.main, &["--exec-path"]);
+    let bash = Path::new(&libexec).ancestors().map(|d| d.join("bin").join("bash.exe")).find(|b| b.is_file()).expect("Git for Windows has bash");
+    let mut c = Command::new(bash);
+    c.args(["-c", "\"$ONELANE_EXE\" start --spare -p hi 2>&1 | tail -5"]).env("ONELANE_EXE", env!("CARGO_BIN_EXE_onelane"));
+    let mut c = start_with_spare(&e, c);
+    let t0 = Instant::now();
+    let o = c.output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(text.contains("fake claude ran"), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(30), "the pipeline took {:?}", t0.elapsed());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_background_worker_inherits_no_handle_of_its_caller() {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    type Handle = *mut std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(read: *mut Handle, write: *mut Handle, security: *const std::ffi::c_void, size: u32) -> i32;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+    }
+    let e = setup("handles");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_onelane"));
+    c.args(["start", "--spare", "hi"]).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut c = start_with_spare(&e, c);
+    // An inheritable pipe that is none of the child's three standard handles.
+    let (mut r, mut w): (Handle, Handle) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut pipe, held) = unsafe {
+        assert_ne!(CreatePipe(&mut r, &mut w, std::ptr::null(), 0), 0);
+        assert_ne!(SetHandleInformation(w, 1, 1), 0);
+        (std::fs::File::from_raw_handle(r), std::fs::File::from_raw_handle(w))
+    };
+    let mut child = c.spawn().unwrap();
+    drop(held);
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    let t0 = Instant::now();
+    let mut rest = Vec::new();
+    pipe.read_to_end(&mut rest).unwrap(); // returns when the last process that holds the other end lets go
+    assert!(t0.elapsed() < Duration::from_secs(30), "the pipe stayed open for {:?}", t0.elapsed());
+}

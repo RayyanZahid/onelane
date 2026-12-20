@@ -573,47 +573,126 @@ pub fn sha1_hex(text: &str) -> String {
     h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
-/// Start this same binary again as a background process that outlives the caller.
+/// Start this program again in the background, with nothing of the caller's kept open.
+#[cfg(not(windows))]
 pub fn spawn_detached(args: &[String], cwd: &str) -> Option<u32> {
-    let exe = std::env::current_exe().ok()?;
-    let mut c = Command::new(exe);
-    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0000_0008 | 0x0000_0200); // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        stop_inheriting_std_handles();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.process_group(0);
-    }
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new(std::env::current_exe().ok()?);
+    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
     c.spawn().ok().map(|ch| ch.id())
 }
 
-/// Windows passes every inheritable handle to a child process, whatever its own stdio is set
-/// to. A hook's stdout is the pipe Claude Code reads, so a background worker that inherited it
-/// would keep that pipe open, and Claude Code would wait for the worker to exit before the
-/// hook counted as finished. Marking this process's own std handles non-inheritable before the
-/// spawn lets the hook return at once. Unix closes those descriptors in the child already.
+/// Start this program again in the background, with nothing of the caller's kept open.
+///
+/// Windows passes every inheritable handle to a child, whatever its own stdio is set to, and the
+/// standard library can't limit that yet. A shell can hand onelane more than its three standard
+/// handles. A worker that inherits one end of a pipe keeps the pipe open, so `onelane start | tail`
+/// or the program that ran a hook would wait for the worker. The list below names the one handle
+/// the child gets, which is NUL.
 #[cfg(windows)]
-fn stop_inheriting_std_handles() {
+pub fn spawn_detached(args: &[String], cwd: &str) -> Option<u32> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct StartupInfoEx {
+        size: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        place: [u32; 7],
+        flags: u32,
+        show: u16,
+        reserved2_len: u16,
+        reserved2: *mut u8,
+        stdin: Handle,
+        stdout: Handle,
+        stderr: Handle,
+        attributes: *mut c_void,
+    }
+    #[repr(C)]
+    struct ProcessInformation {
+        process: Handle,
+        thread: Handle,
+        pid: u32,
+        tid: u32,
+    }
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
-        fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
+        fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, attribute: usize, value: *const c_void, size: usize, previous: *mut c_void, returned: *mut usize) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+        fn CreateProcessW(app: *const u16, line: *mut u16, process: *const c_void, thread: *const c_void, inherit: i32, flags: u32, env: *const c_void, cwd: *const u16, startup: *const StartupInfoEx, info: *mut ProcessInformation) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
     }
     const HANDLE_FLAG_INHERIT: u32 = 1;
-    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE are -10, -11 and -12 as a DWORD.
-    for which in [(-10i32) as u32, (-11i32) as u32, (-12i32) as u32] {
-        unsafe {
-            let h = GetStdHandle(which);
-            if !h.is_null() && h as isize != -1 {
-                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT
+    const FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0008_0000;
+
+    let exe = std::env::current_exe().ok()?;
+    let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut line: Vec<u16> = Vec::new();
+    line.push(b'"' as u16); // a path holds no quote
+    line.extend(exe.as_os_str().encode_wide());
+    line.push(b'"' as u16);
+    for a in args {
+        line.extend(format!(" {}", quote_arg(a)).encode_utf16());
     }
+    line.push(0);
+    let dir: Vec<u16> = cwd.encode_utf16().chain([0]).collect();
+    let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL").ok()?;
+    let only: [Handle; 1] = [nul.as_raw_handle()];
+    unsafe {
+        if SetHandleInformation(only[0], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+            return None;
+        }
+        let mut size = 0usize;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size); // asks for the size
+        let mut space = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        let list = space.as_mut_ptr().cast::<c_void>();
+        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+            return None;
+        }
+        let set = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, only.as_ptr().cast(), std::mem::size_of_val(&only), std::ptr::null_mut(), std::ptr::null_mut());
+        let mut startup: StartupInfoEx = std::mem::zeroed();
+        startup.size = std::mem::size_of::<StartupInfoEx>() as u32;
+        startup.flags = STARTF_USESTDHANDLES;
+        (startup.stdin, startup.stdout, startup.stderr) = (only[0], only[0], only[0]);
+        startup.attributes = list;
+        let mut info: ProcessInformation = std::mem::zeroed();
+        let ok = set != 0
+            && CreateProcessW(app.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, FLAGS, std::ptr::null(), dir.as_ptr(), &startup, &mut info) != 0;
+        DeleteProcThreadAttributeList(list);
+        if !ok {
+            return None;
+        }
+        CloseHandle(info.thread);
+        CloseHandle(info.process);
+        Some(info.pid)
+    }
+}
+
+/// Quote one argument the way Windows programs split their command line again.
+#[cfg(any(windows, test))]
+fn quote_arg(a: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for ch in a.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        // Backslashes count double in front of a quote, and the quote needs one of its own.
+        out.push_str(&"\\".repeat(if ch == '"' { slashes * 2 + 1 } else { slashes }));
+        slashes = 0;
+        out.push(ch);
+    }
+    out + &"\\".repeat(slashes * 2) + "\""
 }
 
 // ------------------------------------------------------------------ single-instance lock
@@ -696,5 +775,13 @@ mod tests {
         assert_eq!(super::iso_utc(951_782_400.5), "2000-02-29T00:00:00.500+00:00");
         assert_eq!(super::iso_utc(1_797_749_407.49), "2026-12-20T06:50:07.490+00:00");
         assert_eq!(super::iso_utc(1_798_761_599.9996), "2027-01-01T00:00:00.000+00:00");
+    }
+
+    #[test]
+    fn arguments_are_quoted_for_windows() {
+        assert_eq!(super::quote_arg("wt"), r#""wt""#);
+        assert_eq!(super::quote_arg(""), r#""""#);
+        assert_eq!(super::quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(super::quote_arg(r#"say \"hi\\" x"#), r#""say \\\"hi\\\\\" x""#);
     }
 }
