@@ -337,6 +337,21 @@ def gates_of_whoever_drains(r):
 
 
 @case
+def gate_of_one_submission_bounces_another(r):
+    """One session waits in the queue. Another submits with a gate of its own, and lands both."""
+    sid, p = r.session("bbbb0009")
+    r.commit(p, {"b.txt": "b\n"}, "b")
+    r.ol("lander", "stop")
+    assert r.submit(sid)["state"] == "queued"
+    r.ol("lander", "resume")
+    sid2, p2 = r.session("bbbb000a")
+    r.commit(p2, {"c.txt": "c\n"}, "c")
+    r.submit(sid2, "--wait", "--timeout", "20", "--gate-cmd", "false")
+    e = r.entries(sid)[0]
+    return e["state"] == "bounced", f"the entry submitted with no gate: {e['state']} ({e.get('reason')})"
+
+
+@case
 def secret_scan_passes_when_git_fails(r):
     """The scan reads the output of `git diff` without looking at its exit code."""
     sid, p = r.session("bbbb0006")
@@ -664,11 +679,14 @@ def empty_entry_file_slows_everything(r):
 
 # The cases that differ, by version.
 RECORDED = {
-    "0.7.1": {"edit_after_the_check_deleted", "upgrade_undoes_a_revert", "killed_merge_blocks_later_lands"},
+    "0.7.1": {
+        "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "killed_merge_blocks_later_lands",
+        "gate_of_one_submission_bounces_another",
+    },
     "0.7.0": {
         "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "overtaken_entry_false_bounce",
         "older_land_hides_a_bounce", "failed_listing_overwrites_a_wip_ref", "killed_merge_blocks_later_lands",
-        "long_merge_is_ignored", "commit_during_the_branch_delete_lost",
+        "long_merge_is_ignored", "commit_during_the_branch_delete_lost", "gate_of_one_submission_bounces_another",
     },
     # These two came later. 0.4.0 refused to remove the amended worktree, and its patch comparison
     # took the reverted commit for landed.

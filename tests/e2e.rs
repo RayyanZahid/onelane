@@ -2440,6 +2440,14 @@ fn a_gate_given_with_a_submission_runs_in_any_lander() {
     assert!(e.main.join("b.txt").is_file());
 }
 
+/// Say when the lander may try an entry again, in seconds from now.
+fn try_again_in(e: &Env, sid: &str, n: u32, seconds: f64) {
+    let file = e.main.join(format!(".git/onelane/entries/{sid}/{n}.json"));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    v["next_try_at"] = Value::from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() + seconds);
+    std::fs::write(&file, v.to_string()).unwrap();
+}
+
 #[test]
 fn an_older_entry_that_a_newer_one_carried_ends_as_landed() {
     let e = setup("carried");
@@ -2449,24 +2457,25 @@ fn an_older_entry_that_a_newer_one_carried_ends_as_landed() {
     let old = git(&path, &["rev-parse", "HEAD"]);
     std::fs::write(e.main.join("a.txt"), "dirty\n").unwrap();
     let branch = format!("s/{sid}");
-    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "3"]);
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "30"]);
     assert_eq!(v["state"], "queued", "{v}");
+    try_again_in(&e, &sid, 1, 600.0);
     commit(&path, "a.txt", "one\nv2\nthree\n", "v2");
     let new = git(&path, &["rev-parse", "HEAD"]);
     git(&e.main, &["checkout", "--", "a.txt"]);
     std::thread::sleep(Duration::from_millis(1100)); // two replays of one commit in one second have the same id
     let (_, v) = submit(&e, &sid, &[]);
     assert_eq!(v["state"], "landed", "{v}");
-    std::thread::sleep(Duration::from_millis(3200));
+    try_again_in(&e, &sid, 1, 0.0);
     let first = || onelane(&e, &["lander", "status", "--session", &sid]).1[0].clone();
     #[cfg(unix)]
     {
         // While git can't say whether the newer commit holds the older one, the entry waits.
         let env = git_that(&e, &format!("case \"$*\" in *\"--is-ancestor {old} {new}\"*) exit 128;; esac"));
-        run(&e, &e.main, &["lander", "run", "--once", "--retry-base", "0.1"], &[("PATH", &env)], None);
+        run(&e, &e.main, &["lander", "run", "--once"], &[("PATH", &env)], None);
         assert_eq!(first()["state"], "queued", "{}", first());
         assert!(first()["detail"].as_str().unwrap().contains("could not say"), "{}", first());
-        std::thread::sleep(Duration::from_millis(600));
+        try_again_in(&e, &sid, 1, 0.0);
     }
     assert_ne!(old, new);
     onelane_ok(&e, &["lander", "run", "--once"]);
@@ -2481,8 +2490,9 @@ fn a_land_settles_only_the_notice_it_answers() {
     commit(&path, "a.txt", "ONE\ntwo\nthree\n", "first");
     std::fs::write(e.main.join("a.txt"), "dirty\n").unwrap();
     let branch = format!("s/{sid}");
-    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "3"]);
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &branch, "--retry-base", "30"]);
     assert_eq!(v["state"], "queued", "{v}");
+    try_again_in(&e, &sid, 1, 600.0);
     commit(&path, "c.txt", "c\n", "second");
     let (_, v) = submit(&e, &sid, &["--gate-cmd", "exit 1"]);
     assert_eq!(v["reason"], "gate_failed", "{v}");
@@ -2492,7 +2502,7 @@ fn a_land_settles_only_the_notice_it_answers() {
     };
     // The older entry lands after the newer one bounced, and says nothing about it.
     git(&e.main, &["checkout", "--", "a.txt"]);
-    std::thread::sleep(Duration::from_millis(3200));
+    try_again_in(&e, &sid, 1, 0.0);
     onelane_ok(&e, &["lander", "run", "--once"]);
     let (_, v) = onelane(&e, &["lander", "status", "--session", &sid]);
     assert_eq!((&v[0]["state"], &v[1]["state"]), (&Value::from("landed"), &Value::from("bounced")), "{v}");
