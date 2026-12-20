@@ -633,7 +633,9 @@ RECORDED = {
         "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "overtaken_entry_false_bounce",
         "older_land_hides_a_bounce", "failed_listing_overwrites_a_wip_ref", "killed_merge_blocks_later_lands",
     },
-    "0.4.0": {f.__name__ for f in CASES},
+    # These two came later. 0.4.0 refused to remove the amended worktree, and its patch comparison
+    # took the reverted commit for landed.
+    "0.4.0": {f.__name__ for f in CASES} - {"amend_after_landing_reported_landed", "upgrade_undoes_a_revert"},
 }
 
 

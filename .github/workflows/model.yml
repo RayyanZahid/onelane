@@ -44,7 +44,7 @@ jobs:
       matrix:
         run: ${{ fromJSON(needs.plan.outputs.runs) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30 # the longest takes 15
     steps:
       - uses: actions/checkout@v4
       - run: sh model/check.sh only "$RUN"
