@@ -68,7 +68,7 @@ fn sound(c: &Cfg, s: &Value) -> Res<bool> {
     let meta = read_json(&pj(&wt::meta_dir(c), &format!("{sid}.json"))).unwrap_or(Value::Null);
     let transcripts = list_dir_names(&keep::transcript_dir(path)).iter().any(|n| n.ends_with(".jsonl"));
     let unused = meta.is_object() && meta["last_open"].is_null() && !transcripts && stamps(path, &meta["copied"]) == s["stamps"];
-    let f = wt::facts(c, path, info.head.as_deref(), branch);
+    let f = wt::facts(c, path, info.head.as_deref(), branch, info.locked);
     Ok(rules::may_refresh_spare(info.branch.as_deref() == Some(branch), unused, f))
 }
 

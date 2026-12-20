@@ -147,6 +147,8 @@ pub struct Reg {
     pub branch: Option<String>,
     /// The commit the worktree is on, on a branch or not.
     pub head: Option<String>,
+    /// By `git worktree lock`.
+    pub locked: bool,
 }
 
 pub fn meta_dir(c: &Cfg) -> String {
@@ -169,12 +171,16 @@ pub fn registered(repo: &str) -> Res<HashMap<String, Reg>> {
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             let k = ckey(p);
-            out.insert(k.clone(), Reg { path: norm(p), branch: None, head: None });
+            out.insert(k.clone(), Reg { path: norm(p), branch: None, head: None, locked: false });
             cur = Some(k);
         } else if let Some(h) = line.strip_prefix("HEAD ") {
             if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
                 // An unborn branch shows as zeros: there is no commit to lose.
                 r.head = Some(h.trim().to_string()).filter(|x| x.bytes().any(|b| b != b'0'));
+            }
+        } else if line == "locked" || line.starts_with("locked ") {
+            if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
+                r.locked = true;
             }
         } else if let Some(b) = line.strip_prefix("branch ") {
             if let Some(r) = cur.as_ref().and_then(|k| out.get_mut(k)) {
@@ -504,7 +510,7 @@ fn branch_exists(c: &Cfg, branch: &str) -> bool {
 }
 
 /// Everything the rules need to know about one worktree.
-pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
+pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str, locked: bool) -> Facts {
     let exists = Path::new(path).is_dir();
     let mut clean = Answer::Unknown;
     if exists {
@@ -514,6 +520,7 @@ pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
         }
     }
     Facts {
+        locked,
         exists,
         clean,
         head_known: head.is_some(),
@@ -525,6 +532,9 @@ pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
 fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
     let at = head_chars(head.unwrap_or("unknown"), 8);
     match k {
+        Keep::Locked => "locked: `git worktree lock` asks for this worktree to be kept (`git worktree unlock` it first)".to_string(),
+        Keep::InUse => "in use: a process is running in the worktree (end it, or --force)".to_string(),
+        Keep::UseUnknown => "in use: could not tell whether a process is running in the worktree (--force removes it)".to_string(),
         Keep::Dirty => "dirty: uncommitted changes in the worktree (commit and submit, or --force)".to_string(),
         Keep::StatusUnreadable => "status unreadable: git status failed, so the worktree may hold uncommitted work (fix it, or --force)".to_string(),
         Keep::BranchUnlanded => format!("unlanded: {branch} is not contained in {} (submit it, or --force)", c.trunk),
@@ -534,11 +544,11 @@ fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
     }
 }
 
-/// Registered worktrees whose folder is inside `path`, deepest first: (path, commit, branch).
-fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>, Option<String>)> {
+/// Registered worktrees whose folder is inside `path`, deepest first: (path, commit, branch, locked).
+fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>, Option<String>, bool)> {
     let sep = if cfg!(windows) { "\\" } else { "/" };
     let under = format!("{}{sep}", ckey(path));
-    let mut v: Vec<_> = reg.iter().filter(|(k, _)| k.starts_with(&under)).map(|(_, r)| (r.path.clone(), r.head.clone(), r.branch.clone())).collect();
+    let mut v: Vec<_> = reg.iter().filter(|(k, _)| k.starts_with(&under)).map(|(_, r)| (r.path.clone(), r.head.clone(), r.branch.clone(), r.locked)).collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.0.len()));
     v
 }
@@ -570,24 +580,24 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
         .or_else(|| meta["branch"].as_str().map(|b| b.to_string()))
         .unwrap_or_else(|| format!("s/{sid}"));
     let head = info.and_then(|i| i.head.clone());
-    if !force {
-        if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
-            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
-        }
+    let locked = info.map_or(false, |i| i.locked);
+    let used = || if force { Answer::No } else { in_use(&path) };
+    if let Some(k) = rules::removal(facts(c, &path, head.as_deref(), &branch, locked), used(), force) {
+        return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
     }
 
     // Claude Code can put a subagent's worktree inside this one, at .claude/worktrees/<name>. Deleting
     // the folder deletes it too, so each one must pass the same test, and goes first.
     let inner = nested(&reg, &path);
-    for (ipath, ihead, ibranch) in &inner {
-        let f = facts(c, ipath, ihead.as_deref(), ibranch.as_deref().unwrap_or(""));
-        if let Some(k) = rules::keep_reason(f).filter(|_| !force) {
+    for (ipath, ihead, ibranch, ilocked) in &inner {
+        let f = facts(c, ipath, ihead.as_deref(), ibranch.as_deref().unwrap_or(""), *ilocked);
+        if let Some(k) = rules::removal(f, Answer::No, force) { // `used` looked in here too
             let why = keep_text(c, k, ibranch.as_deref().unwrap_or("its branch"), ihead.as_deref());
             return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("nested worktree {ipath}: {why}")}));
         }
     }
     let mut nested_removed: Vec<String> = Vec::new();
-    for (ipath, ihead, ibranch) in &inner {
+    for (ipath, ihead, ibranch, _) in &inner {
         if let Some(h) = ihead {
             if rules::needs_rescue(true, landed_commit(c, h)) {
                 git_must(&c.main, &["update-ref", &format!("refs/rescue/{sid}-{}", head_chars(h, 8)), h])?;
@@ -625,13 +635,14 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     // The copy above can take a while. Look again, so an edit or a commit made meanwhile is seen.
     let now_info = registered(&c.main)?.remove(&ckey(&path));
     let head = now_info.as_ref().and_then(|i| i.head.clone());
+    let locked = now_info.as_ref().map_or(false, |i| i.locked);
     let branch = now_info.and_then(|i| i.branch).unwrap_or(branch);
     let mut rescued: Option<String> = None;
-    if !force {
-        if let Some(k) = rules::keep_reason(facts(c, &path, head.as_deref(), &branch)) {
-            return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
-        }
-    } else if let Some(h) = &head {
+    let busy = used(); // before the facts, because it can take longer than they do
+    if let Some(k) = rules::removal(facts(c, &path, head.as_deref(), &branch, locked), busy, force) {
+        return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
+    }
+    if let Some(h) = &head {
         if rules::needs_rescue(true, landed_commit(c, h)) {
             let r = format!("refs/rescue/{sid}-{}", head_chars(h, 8));
             git_must(&c.main, &["update-ref", &r, h])?;
@@ -726,13 +737,15 @@ fn last_activity(path: &str) -> Option<f64> {
     stamps.into_iter().fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))))
 }
 
-fn row(c: &Cfg, path: &str, branch: Option<&str>, head: Option<&str>, meta: Option<&Value>, is_registered: bool) -> (Value, Facts) {
+fn row(c: &Cfg, path: &str, info: Option<&Reg>, meta: Option<&Value>) -> (Value, Facts) {
     let empty = json!({});
     let meta = meta.unwrap_or(&empty);
     let path = norm(path);
     let sid = meta["sid"].as_str().map(|x| x.to_string()).unwrap_or_else(|| basename(&path));
     let own = meta["branch"].as_str().map(|b| b.to_string()).unwrap_or_else(|| format!("s/{sid}"));
-    let f = facts(c, &path, head, branch.unwrap_or(&own));
+    let branch = info.map_or(meta["branch"].as_str(), |i| i.branch.as_deref());
+    let head = info.and_then(|i| i.head.as_deref());
+    let f = facts(c, &path, head, branch.unwrap_or(&own), info.map_or(false, |i| i.locked));
     let yes_no = |a: Answer| match a {
         Answer::Yes => json!(true),
         Answer::No => json!(false),
@@ -762,8 +775,8 @@ fn row(c: &Cfg, path: &str, branch: Option<&str>, head: Option<&str>, meta: Opti
     }
     let v = json!({
         "sid": sid, "path": path, "branch": branch, "pid": pid, "alive": alive, "last_activity": last,
-        "created": meta["created"], "last_open": meta["last_open"], "registered": is_registered,
-        "exists": f.exists, "dirty": dirty, "landed": yes_no(both), "head": head,
+        "created": meta["created"], "last_open": meta["last_open"], "registered": info.is_some(),
+        "locked": f.locked, "exists": f.exists, "dirty": dirty, "landed": yes_no(both), "head": head,
     });
     (v, f)
 }
@@ -800,14 +813,14 @@ fn rows(c: &Cfg) -> Res<Vec<(Value, Facts)>> {
         if m.is_none() && !k.starts_with(&root_k) {
             continue; // not a session worktree (a subagent's isolated checkout, say): leave it alone
         }
-        rows.push(row(c, &info.path, info.branch.as_deref(), info.head.as_deref(), m.as_ref(), true));
+        rows.push(row(c, &info.path, Some(info), m.as_ref()));
     }
     let mut left: Vec<(String, Value)> = metas.into_iter().collect();
     left.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, m) in left {
         // metadata with no registered worktree: a crashed create, or a manual delete
         let p = m["path"].as_str().unwrap_or("").to_string();
-        rows.push(row(c, &p, m["branch"].as_str(), None, Some(&m), false));
+        rows.push(row(c, &p, None, Some(&m)));
     }
     Ok(rows)
 }
@@ -938,6 +951,7 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
             Sweep::Spare => Some("the spare worktree, kept ready for the next session".to_string()),
             Sweep::Live => Some("session alive".to_string()),
             Sweep::Recent => Some(format!("no pid; idle < {idle_hours}h")),
+            Sweep::Locked => Some("locked with `git worktree lock`".to_string()),
             Sweep::Dirty => {
                 // Uncommitted edits are never discarded, and they are not left unseen either.
                 if r["last_activity"].as_f64().map_or(true, |l| t - l > 24.0 * 3600.0) {

@@ -231,7 +231,7 @@ From there you work as usual. The flow goes like this.
 2. When the tree is clean and holds new commits, the Stop hook submits them to the lander in the background.
 3. The lander replays the commits onto trunk with `git merge-tree`, which needs no checkout. It then runs the gates.
 4. The lander advances your main checkout with `git merge --ff-only`. The branch and the files on disk move together.
-5. When the session ends and all its work has landed, the SessionEnd hook removes the worktree.
+5. When the session ends and all its work has landed, the SessionEnd hook removes the worktree. It stays while a process is running in it, and while it is locked with `git worktree lock`.
 
 ## Resume a session
 
@@ -481,7 +481,7 @@ The credential check is small. Add your own scanner as a gate command if you nee
 
 ## What is proven, and what is tested?
 
-The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean and its commit and branch are both on trunk, and that an unclear answer keeps it. It also proves that the spare is reset only when nobody has used it and it holds no work, and that it is handed out only when it is clean and on trunk's commit. The program runs the same functions that were proven.
+The rules that decide whether a worktree may be deleted, whether a commit counts as landed, and whether a session's commit is submitted are in `src/rules.rs`. [Verus](https://github.com/verus-lang/verus) proves that a worktree is removed only when it is clean, its commit and branch are both on trunk, nobody locked it and no process is running in it, and that an unclear answer keeps it. It proves that a replay starts after the session's newest landed commit, and that an older submission never adds anything to trunk after a newer one from the same session. It also proves that the spare is reset only when nobody has used it and it holds no work, and that it is handed out only when it is clean and on trunk's commit. The program runs the same functions that were proven.
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
