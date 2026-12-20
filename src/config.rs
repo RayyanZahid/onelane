@@ -35,6 +35,19 @@ pub struct Cfg {
     pub user: String,
     pub domain: String,
     pub user_name: String,
+    /// Templates for a session's git identity. `{sid}` is the session's short id.
+    pub session_email: Option<String>,
+    pub session_name: Option<String>,
+    pub lander_email: Option<String>,
+    pub lander_name: String,
+    /// Extra environment variables for `start`.
+    pub env: Vec<(String, String)>,
+    /// The file events are appended to, and constant fields for every row.
+    pub events: Option<String>,
+    pub event_fields: serde_json::Map<String, Value>,
+    pub spare: bool,
+    /// A lock file another program holds while it moves trunk. The lander takes it for each land.
+    pub extra_lock: Option<String>,
 }
 
 fn strs(file: &Option<Value>, k: &str) -> Option<Vec<String>> {
@@ -48,6 +61,17 @@ fn fstr(file: &Option<Value>, k: &str) -> Option<String> {
 
 fn fbool(file: &Option<Value>, k: &str) -> Option<bool> {
     file.as_ref()?.get(k)?.as_bool()
+}
+
+/// A JSON object of text values. Numbers and booleans are written out as text.
+fn fmap(file: &Option<Value>, k: &str) -> Vec<(String, String)> {
+    let obj = file.as_ref().and_then(|f| f.get(k)).and_then(|v| v.as_object());
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        _ => None,
+    };
+    obj.into_iter().flatten().filter(|(k, _)| !k.is_empty() && !k.contains(['=', '\0'])).filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect()
 }
 
 /// The main checkout: the flag, else $ONELANE_MAIN, else the parent of the common git dir.
@@ -135,6 +159,11 @@ impl Cfg {
             gate_cmds.push(c);
         }
 
+        // A relative path is inside the main checkout, so every session writes the same file.
+        let events = envs("ONELANE_EVENTS").or_else(|| fstr(&file, "events")).filter(|p| p != "0").map(|p| norm(&pj(&main, &p)));
+
+        let extra_lock = fstr(&file, "extra_lock").map(|p| norm(&pj(&main, &p)));
+
         Ok(Cfg {
             main,
             common,
@@ -168,16 +197,43 @@ impl Cfg {
             user,
             domain,
             user_name,
+            session_email: fstr(&file, "session_email"),
+            session_name: fstr(&file, "session_name"),
+            lander_email: fstr(&file, "lander_email"),
+            lander_name: fstr(&file, "lander_name").unwrap_or_else(|| "onelane-lander".to_string()),
+            env: fmap(&file, "env"),
+            events,
+            event_fields: file.as_ref().and_then(|f| f.get("event_fields")).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
+            spare: fbool(&file, "spare").unwrap_or(false),
+            extra_lock,
         })
     }
 
     /// Each session commits under its own address, so `git log --author` finds its work.
     pub fn email(&self, sid: &str) -> String {
-        format!("{}+{}@{}", self.user, sid, self.domain)
+        match &self.session_email {
+            Some(t) => t.replace("{sid}", sid),
+            None => format!("{}+{}@{}", self.user, sid, self.domain),
+        }
     }
 
     pub fn name(&self, sid: &str) -> String {
-        format!("{} (claude {})", self.user_name, sid)
+        match &self.session_name {
+            Some(t) => t.replace("{sid}", sid),
+            None => format!("{} (claude {})", self.user_name, sid),
+        }
+    }
+
+    pub fn lander_email(&self) -> String {
+        self.lander_email.clone().unwrap_or_else(|| self.email("lander"))
+    }
+
+    /// One address for every session would make each session's commits look like everyone's.
+    pub fn check_identity(&self) -> Res<()> {
+        match &self.session_email {
+            Some(t) if !t.contains("{sid}") => Err(format!("session_email in .onelane.json must contain {{sid}}: {t:?}")),
+            _ => Ok(()),
+        }
     }
 
     pub fn state_dir(&self) -> String {

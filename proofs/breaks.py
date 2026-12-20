@@ -19,6 +19,12 @@ BREAKS = {
     "off-branch-submitted": ("Some(_) => Sweep::OffBranch,", "Some(_) => Sweep::Unlanded,"),
     "unknown-never-submitted": ("Answer::Yes => Stop::Quiet,\n            _ => if handled", "Answer::Yes | Answer::Unknown => Stop::Quiet,\n            _ => if handled"),
     "block-loops": ("Answer::No => if blocked_already {", "Answer::No => if false {"),
+    "spare-swept": ("if spare {\n        return Sweep::Spare;\n    }", ""),
+    "used-spare-reset": ("if own_branch && unused && f.exists {", "if own_branch && f.exists {"),
+    "foreign-spare-reset": ("if own_branch && unused && f.exists {", "if unused && f.exists {"),
+    "spare-with-work-reset": ("            None => true,\n            Some(_) => false,", "            None => true,\n            Some(_) => true,"),
+    "dirty-spare-handed-out": ("            Answer::Yes => true,\n            _ => false,\n        },\n        _ => false,", "            Answer::Yes => true,\n            _ => false,\n        },\n        _ => true,"),
+    "old-spare-handed-out": ("            Answer::Yes => true,\n            _ => false,\n        },", "            Answer::Yes => true,\n            _ => true,\n        },"),
     "one-retry-too-many": ("max_tries - tries_so_far > 1", "max_tries - tries_so_far >= 1"),
     "landed-without-proof": ("match on_trunk {\n        Answer::Yes => true,\n        _ => false,", "match on_trunk {\n        Answer::Yes => true,\n        _ => true,"),
 }

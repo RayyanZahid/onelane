@@ -13,6 +13,7 @@
 //! The lander never pushes.
 
 use crate::config::Cfg;
+use crate::events::{emit, Event};
 use crate::rules::Answer;
 use crate::secrets;
 use crate::util::*;
@@ -215,6 +216,7 @@ impl<'a> Lander<'a> {
             Ok(x) => x,
             Err(err) => return fail("internal", err),
         };
+        self.event("git.submit", &e, now() - t0, &head, None, None, json!({"entry_id": e["entry_id"], "ref": e["ref"]}));
         if let Some(trunk) = self.rev(&self.c.trunk_ref()) {
             if self.is_ancestor(&head, &trunk) {
                 self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
@@ -222,6 +224,11 @@ impl<'a> Lander<'a> {
             }
         }
         self.finish_submit(e, wait, timeout, lock_wait, t0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event(&self, verb: &str, e: &Value, elapsed_s: f64, subject: &str, files: Option<usize>, error_kind: Option<&str>, extra: Value) {
+        emit(self.c, Event { verb, ok: error_kind.is_none(), elapsed_s, session: &s(e, "session"), subject, files, error_kind, extra });
     }
 
     fn finish_submit(&self, e: Value, wait: bool, timeout: f64, lock_wait: f64, t0: f64) -> Value {
@@ -294,7 +301,24 @@ impl<'a> Lander<'a> {
             for e in &group {
                 seen.insert(s(e, "entry_id"));
             }
-            match self.land_group(group.clone()) {
+            // Another program may move the same trunk. Its lock is held from reading trunk to the
+            // refresh of the main checkout, and no longer, so it gets its turn between two lands.
+            let shared = match self.c.extra_lock.as_deref().map(|p| Lock::wait_open(p, 2.0)) {
+                None => Ok(None),
+                Some(Ok(None)) => {
+                    // Its turn. The entries stay queued and this does not count as a try.
+                    for e in &group {
+                        let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+                        cur["reason"] = json!("waiting_for_lock");
+                        cur["detail"] = json!(format!("another program holds {}", self.c.extra_lock.as_deref().unwrap_or("")));
+                        let _ = self.save(&cur);
+                        done.push(cur);
+                    }
+                    break;
+                }
+                Some(r) => r,
+            };
+            match shared.and_then(|_held| self.land_group(group.clone())) {
                 Ok(mut r) => done.append(&mut r),
                 Err(ex) => {
                     // A lander fault is never the session's fault: defer, do not bounce.
@@ -387,8 +411,8 @@ impl<'a> Lander<'a> {
                 ("GIT_AUTHOR_NAME", parts[0].to_string()),
                 ("GIT_AUTHOR_EMAIL", parts[1].to_string()),
                 ("GIT_AUTHOR_DATE", parts[2].to_string()),
-                ("GIT_COMMITTER_NAME", "onelane-lander".to_string()),
-                ("GIT_COMMITTER_EMAIL", self.c.email("lander")),
+                ("GIT_COMMITTER_NAME", self.c.lander_name.clone()),
+                ("GIT_COMMITTER_EMAIL", self.c.lander_email()),
             ];
             let o = git(
                 &["commit-tree", &tree, "-p", &tip],
@@ -743,6 +767,9 @@ impl<'a> Lander<'a> {
     fn terminal(&self, e: &Value, state: &str, extra: Value) -> Value {
         let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
         if let Some(o) = cur.as_object_mut() {
+            // Why it had to wait says nothing about how it ended.
+            o.remove("reason");
+            o.remove("detail");
             if let Some(x) = extra.as_object() {
                 for (k, v) in x {
                     o.insert(k.clone(), v.clone());
@@ -762,6 +789,7 @@ impl<'a> Lander<'a> {
     }
 
     fn landed(&self, e: &Value, sha: &str, files: Vec<String>, t_start: f64, gate_s: f64, batch_size: usize, note: Option<&str>) -> Value {
+        let n_files = files.len();
         let mut extra = json!({"sha": sha, "files": files, "t_start": t_start, "gate_s": round3(gate_s), "batch_size": batch_size});
         if let Some(n) = note {
             extra["note"] = json!(n);
@@ -773,6 +801,9 @@ impl<'a> Lander<'a> {
         let r = self.terminal(e, "landed", extra);
         self.del_wip(e);
         self.resolve_bounce(e);
+        let waited = t_start - f(e, "t_submit");
+        self.event("git.land", e, f(&r, "t_end") - f(e, "t_submit"), sha, Some(n_files), None,
+            json!({"queue_wait_s": round3(waited), "gate_s": round3(gate_s), "batch_size": batch_size, "entry_id": e["entry_id"]}));
         r
     }
 
@@ -804,6 +835,9 @@ impl<'a> Lander<'a> {
         let mut rec = latest;
         rec["history"] = Value::Array(hist);
         let _ = write_json_atomic(&bfile, &rec);
+        let waited = t_start - f(e, "t_submit");
+        self.event("git.bounce", e, f(&r, "t_end") - f(e, "t_submit"), &s(e, "head"), Some(files.len()), Some(reason),
+            json!({"queue_wait_s": round3(waited), "gate_s": round3(gate_s), "batch_size": 1, "entry_id": e["entry_id"]}));
         r
     }
 

@@ -11,6 +11,7 @@
 //!     `fetch --refmap=` and FETCH_HEAD, which is per worktree.
 
 use crate::config::Cfg;
+use crate::events::{emit, Event};
 use crate::keep;
 use crate::lander::Lander;
 use crate::rules::{self, Answer, Facts, Keep, Sweep};
@@ -199,6 +200,7 @@ fn ensure_ext(c: &Cfg) -> Res<()> {
 
 /// Turn on per-worktree config. Run once per repository.
 pub fn init(c: &Cfg) -> Res<Value> {
+    c.check_identity()?;
     if !ext_on(&c.main) {
         git_must(&c.main, &["config", "extensions.worktreeConfig", "true"])?;
     }
@@ -215,8 +217,55 @@ pub fn init(c: &Cfg) -> Res<Value> {
 
 // ------------------------------------------------------------------ create
 
-pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Option<u32>, claude_sid: Option<&str>, links: bool) -> Res<Value> {
+/// Who commits in this worktree. Written per worktree, never into the shared config.
+pub fn set_identity(c: &Cfg, path: &str, sid: &str) -> Res<()> {
+    git_must(path, &["config", "--worktree", "user.email", &c.email(sid)])?;
+    git_must(path, &["config", "--worktree", "user.name", &c.name(sid)])?;
+    Ok(())
+}
+
+/// Note that a session opened the registered worktree at `path`.
+fn reuse(c: &Cfg, sid: &str, path: &str, info: &Reg, pid: Option<u32>, claude_sid: Option<&str>, t0: f64) -> Res<Value> {
+    let mpath = pj(&meta_dir(c), &format!("{sid}.json"));
+    let mut meta = read_json(&mpath).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    let b = info.branch.clone().unwrap_or_else(|| format!("s/{sid}"));
+    meta["sid"] = json!(sid);
+    meta["path"] = json!(path);
+    meta["branch"] = json!(b);
+    meta["last_open"] = json!(now());
+    if let Some(p) = pid {
+        meta["pid"] = json!(p);
+    }
+    if let Some(x) = claude_sid {
+        meta["claude_session_id"] = json!(x);
+    }
+    write_json_atomic(&mpath, &meta)?;
+    opened(c, sid, &b, t0, json!({"reused": true}));
+    Ok(json!({"ok": true, "reused": true, "sid": sid, "path": path, "branch": b, "sparse": meta["sparse"], "port": meta["port"]}))
+}
+
+fn opened(c: &Cfg, sid: &str, branch: &str, t0: f64, extra: Value) {
+    emit(c, Event { verb: "git.worktree_open", ok: true, elapsed_s: now() - t0, session: sid, subject: branch, files: None, error_kind: None, extra });
+}
+
+/// Open the worktree folder `name` under the root for a session that goes on there. Its name need
+/// not match the session's id. A worktree that was removed is made again under the same name.
+pub fn reopen(c: &Cfg, name: &str, pid: Option<u32>, claude_sid: &str) -> Res<Value> {
     ensure_ext(c)?;
+    let path = pj(&canon(&c.root), name);
+    if let Some(info) = registered(&c.main)?.get(&ckey(&path)) {
+        return reuse(c, name, &path, info, pid, Some(claude_sid), now());
+    }
+    if sid8(name)? != name {
+        return Err(format!("{path}, where this session started, is gone"));
+    }
+    create(c, name, None, false, pid, Some(claude_sid), true)
+}
+
+pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Option<u32>, claude_sid: Option<&str>, links: bool) -> Res<Value> {
+    let t0 = now();
+    ensure_ext(c)?;
+    c.check_identity()?;
     let sid = sid8(session)?;
     std::fs::create_dir_all(&c.root).map_err(|e| format!("cannot create the worktree root {}: {e}", c.root))?;
     let root = canon(&c.root);
@@ -226,20 +275,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
     let reg = registered(&c.main)?;
 
     if let Some(info) = reg.get(&ckey(&path)) {
-        let mut meta = read_json(&mpath).filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
-        let b = info.branch.clone().unwrap_or_else(|| branch.clone());
-        meta["sid"] = json!(sid);
-        meta["path"] = json!(path);
-        meta["branch"] = json!(b);
-        meta["last_open"] = json!(now());
-        if let Some(p) = pid {
-            meta["pid"] = json!(p);
-        }
-        if let Some(x) = claude_sid {
-            meta["claude_session_id"] = json!(x);
-        }
-        write_json_atomic(&mpath, &meta)?;
-        return Ok(json!({"ok": true, "reused": true, "sid": sid, "path": path, "branch": b, "sparse": meta["sparse"], "port": meta["port"]}));
+        return reuse(c, &sid, &path, info, pid, claude_sid, t0);
     }
 
     let occupied = std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false);
@@ -255,8 +291,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
         git_must(&c.main, &["worktree", "add", "-q", "--no-checkout", "--no-track", "-b", &branch, &path, base])?;
     }
     // Per-worktree config before anything reads the tree, so no fsmonitor daemon starts here.
-    git_must(&path, &["config", "--worktree", "user.email", &c.email(&sid)])?;
-    git_must(&path, &["config", "--worktree", "user.name", &c.name(&sid)])?;
+    set_identity(c, &path, &sid)?;
     git_must(&path, &["config", "--worktree", "core.fsmonitor", "false"])?;
     git_must(&path, &["config", "--worktree", "core.longpaths", "true"])?;
     let port = if c.ports { alloc_port(c, &sid) } else { None };
@@ -281,6 +316,7 @@ pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Optio
                       "claude_session_id": claude_sid, "created": now(), "links": made, "copied": copied, "port": port});
     write_json_atomic(&mpath, &meta)?;
     let setup = run_setup(c, &path, &sid, port);
+    opened(c, &sid, &branch, t0, json!({"sparse": sparse, "links": made.len(), "reused": false}));
     let mut res = json!({"ok": true, "reused": false, "sid": sid, "path": path, "branch": branch, "sparse": sparse,
                          "links": made, "copied": copied, "port": port});
     if !setup.is_empty() {
@@ -334,7 +370,7 @@ pub fn copy_in(c: &Cfg, path: &str) -> Vec<String> {
 
 /// Run each `setup` command in the new worktree. A failure is reported, never fatal: the
 /// worktree is already usable, and the session can rerun the step itself.
-fn run_setup(c: &Cfg, path: &str, sid: &str, port: Option<u32>) -> Vec<Value> {
+pub fn run_setup(c: &Cfg, path: &str, sid: &str, port: Option<u32>) -> Vec<Value> {
     let mut out = Vec::new();
     for cmd in &c.setup {
         let env = [
@@ -454,7 +490,7 @@ fn branch_exists(c: &Cfg, branch: &str) -> bool {
 }
 
 /// Everything the rules need to know about one worktree.
-fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
+pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str) -> Facts {
     let exists = Path::new(path).is_dir();
     let mut clean = Answer::Unknown;
     if exists {
@@ -496,6 +532,7 @@ fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>
 // ------------------------------------------------------------------ remove
 
 pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, force_branch: bool) -> Res<Value> {
+    let t0 = now();
     let sid = match (session, path) {
         (Some(x), _) => sid8(x)?,
         (None, Some(p)) => basename(&norm(p)),
@@ -624,6 +661,10 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     }
     let _ = std::fs::remove_file(&mpath);
 
+    emit(c, Event {
+        verb: "git.worktree_remove", ok: true, elapsed_s: now() - t0, session: &sid, subject: &branch, files: None, error_kind: None,
+        extra: json!({"unlinked": unlinked.len(), "branch_deleted": branch_deleted, "forced": force}),
+    });
     let mut res = json!({"ok": true, "sid": sid, "path": path, "branch": branch, "unlinked": unlinked, "branch_deleted": branch_deleted});
     if let Some(k) = &kept {
         if k["kept"].as_u64().unwrap_or(0) > 0 {
@@ -865,7 +906,11 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
     let mut removed: Vec<Value> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
     let t = now();
-    for (mut r, f) in rows(c)? {
+    // Read on both sides of the listing, so a spare that changes hands in between is still seen.
+    let mut spares = crate::spare::protected(c);
+    let all = rows(c)?;
+    spares.extend(crate::spare::protected(c));
+    for (mut r, f) in all {
         let sid = r["sid"].as_str().unwrap_or("").to_string();
         let path = r["path"].as_str().unwrap_or("").to_string();
         // With no pid recorded, how long it sat idle decides.
@@ -874,8 +919,9 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
             ts = mtime(&path);
         }
         let recent = ts.map_or(false, |x| t - x < idle_hours * 3600.0);
-        let why = match rules::sweep(r["alive"].as_bool(), recent, f) {
+        let why = match rules::sweep(spares.contains(&ckey(&path)), r["alive"].as_bool(), recent, f) {
             Sweep::Remove => None,
+            Sweep::Spare => Some("the spare worktree, kept ready for the next session".to_string()),
             Sweep::Live => Some("session alive".to_string()),
             Sweep::Recent => Some(format!("no pid; idle < {idle_hours}h")),
             Sweep::Dirty => {

@@ -163,6 +163,8 @@ These four hooks do nothing in a session that wasn't started with `onelane start
 
 Then ask the person whether they also want the three subagent and worktree hooks. Explain that the two worktree hooks act in every repository on the machine. In a repository set up with `onelane init`, they make the worktrees Claude Code creates for subagents and `claude --worktree` into onelane session worktrees, and SubagentStop lands a subagent's commits when it finishes. In any other repository, they do what Claude Code does by default. Add them only if the person says yes.
 
+If the person wants subagent commits to land but doesn't want worktree creation to change in other repositories, add only `SubagentStop`. Then add `.claude/worktrees/` to the repository's `.gitignore`.
+
 ```json
 "SubagentStop": [{ "hooks": [{ "type": "command", "command": "<onelane> hook subagent-stop" }] }],
 "WorktreeCreate": [{ "hooks": [{ "type": "command", "command": "<onelane> hook worktree-create", "timeout": 600 }] }],
@@ -176,19 +178,24 @@ Check all four of these.
 3. Every hook that was in the backup is still in the file.
 4. Every other key in the backup, such as `permissions` or `model`, is unchanged.
 
-## 8. Ask: tell the person about the two optional extras
+## 8. Ask: tell the person about the optional extras
 
-Don't set either one up unless the person asks.
+Don't set any of these up unless the person asks.
 
 The first is an hourly sweep. A session that crashes never runs its end-of-session hooks, so its committed work waits in its worktree. `onelane wt sweep --submit-unlanded`, run every hour from the main checkout, lands that work and removes finished worktrees. On Windows this is a Task Scheduler task, on Linux a cron line, and on macOS a launchd job.
 
 The second is about other hooks. If the person already has hooks that write files inside the repository, those files keep a session's worktree dirty, and onelane won't remove a dirty worktree. Adding those paths to the repository's `.gitignore` fixes it.
 
+The third is a spare worktree, for a repository whose checkout is slow. With `"spare": true` in `.onelane.json`, onelane keeps one worktree ready and a new session starts in it at once. Run `onelane wt spare fill` to make the first one. Check: it prints `"ok":true`. If it prints `"ok":false`, the `reason` field names the files to add to `.gitignore`.
+
+The fourth is an event log. With `"events": "<path>"` in `.onelane.json`, onelane appends one JSON line to that file for each submission, land, bounce, opened worktree and removed worktree.
+
 ## 9. Hand over
 
-Tell the person these four things.
+Tell the person these five things.
 
 - Start a session with `onelane start` from inside the repository. Any extra arguments go straight to `claude`.
+- Go on with an earlier session with `onelane start -c` for the newest one, or `onelane start -r` to choose from a list.
 - Each session works in its own folder under the worktree root that `onelane init` printed. When a turn ends with a clean tree, its commits land on trunk in the main checkout.
 - onelane never pushes. They push trunk themselves.
 - The README in the onelane repository explains bounces, settings and every command.

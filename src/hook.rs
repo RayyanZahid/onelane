@@ -83,6 +83,33 @@ pub fn detect(cwd: &str) -> Option<Wt> {
     Some(Wt { wt: canon(l[2]), main, sid, branch: head.strip_prefix("refs/heads/").unwrap_or(head).to_string() })
 }
 
+/// A worktree Claude Code made itself for a subagent, directly under the session worktree's
+/// `.claude/worktrees/`. Its branch can have any name, so its sid is made from that name: "sa" and
+/// eight hex digits, the same at every call.
+fn detect_nested(cwd: &str) -> Option<Wt> {
+    if !on() {
+        return None;
+    }
+    let session = envs("ONELANE_SESSION_WT")?;
+    let o = git_in(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel", "--symbolic-full-name", "HEAD"],
+    );
+    let text = o.text();
+    let l: Vec<&str> = text.lines().map(|x| x.trim()).collect();
+    if !o.ok() || l.len() < 4 || ckey(l[0]) == ckey(l[1]) {
+        return None;
+    }
+    let top = canon(l[2]);
+    if ckey(&parent(&top)) != ckey(&pj(&pj(&session, ".claude"), "worktrees")) {
+        return None;
+    }
+    let branch = l[3].strip_prefix("refs/heads/")?.to_string(); // None on a detached HEAD
+    let sid = format!("sa{}", &sha1_hex(&branch)[..8]);
+    let main = envs("ONELANE_MAIN").map(|m| canon(&m)).unwrap_or_else(|| parent(&canon(l[1])));
+    Some(Wt { wt: top, main, sid, branch })
+}
+
 /// True when `hook worktree-create` made this worktree for Claude Code, such as a subagent's.
 /// The subagent inherits its parent's ONELANE_SESSION_WT, so the path check alone would skip
 /// it, and its commits would never be submitted.
@@ -123,11 +150,39 @@ fn head_landed(c: &Cfg, cwd: &str) -> (String, Answer) {
 // ------------------------------------------------------------------ Stop
 
 /// SubagentStop: Claude Code sends it with `cwd` set to the subagent's worktree. For a worktree
-/// onelane made, it does what Stop does for a session: ask for a commit while the tree is dirty,
-/// and submit the commits once it is clean. Claude Code keeps a subagent's worktree and never
-/// sends WorktreeRemove for it, so without this its work would wait for the sweep.
+/// onelane made, and for one Claude Code made inside the session's, it does what Stop does for a
+/// session: ask for a commit while the tree is dirty, and submit the commits once it is clean.
+/// Claude Code keeps a subagent's worktree and never sends WorktreeRemove for it, so without this
+/// its work would wait for the sweep.
+///
+/// A subagent with no worktree of its own runs in the session's. Uncommitted changes there can be
+/// the session's unfinished work, so the session's own Stop deals with them.
 pub fn subagent_stop() -> i32 {
-    stop()
+    if !on() {
+        return 0;
+    }
+    let data = stdin_json();
+    let cwd = cwd_of(&data);
+    let w = match detect_nested(&cwd).or_else(|| detect(&cwd)) {
+        Some(w) => w,
+        None => return 0,
+    };
+    if let Some(session) = envs("ONELANE_SESSION_WT") {
+        if ckey(&session) == ckey(&w.wt) {
+            return 0;
+        }
+        // The parent session shows a bounce of this subagent, which is gone by then.
+        if let (Some(p), Some(c)) = (detect(&session), cfg_for(&w)) {
+            let rec = json!({"sid": w.sid, "wt": w.wt, "branch": w.branch, "ts": now()});
+            let _ = write_json_atomic(&pj(&children_dir(&c.state_dir(), &p.sid), &format!("{}.json", w.sid)), &rec);
+        }
+    }
+    stop_in(&data, w)
+}
+
+/// One file for each subagent worktree of session `sid`.
+fn children_dir(state: &str, sid: &str) -> String {
+    pj(&pj(&pj(state, "hook"), "children"), sid)
 }
 
 pub fn stop() -> i32 {
@@ -139,6 +194,10 @@ pub fn stop() -> i32 {
         Some(w) => w,
         None => return 0,
     };
+    stop_in(&data, w)
+}
+
+fn stop_in(data: &Value, w: Wt) -> i32 {
     let c = match cfg_for(&w) {
         Some(c) => c,
         None => return 0,
@@ -283,7 +342,7 @@ fn sid_without_git(cwd: &str) -> Option<String> {
 /// True when there is certainly no bounce to show. Nearly every prompt takes this path, so it
 /// reads two small files and starts no git process. Anything it cannot read falls through to
 /// the full check, so it can only skip, never wrongly show.
-fn quiet_without_git(cwd: &str) -> bool {
+fn quiet_without_git(cwd: &str, with_children: bool) -> bool {
     let main = match envs("ONELANE_MAIN") {
         Some(m) => m,
         None => return false,
@@ -296,14 +355,18 @@ fn quiet_without_git(cwd: &str) -> bool {
     if !std::path::Path::new(&dotgit).is_dir() {
         return false;
     }
-    let bounce = pj(&pj(&pj(&dotgit, "onelane"), "bounces"), &format!("{sid}.json"));
-    if !std::path::Path::new(&bounce).exists() {
-        return true;
-    }
-    match read_json(&bounce) {
-        Some(b) => b["resolved"].as_bool() == Some(true) || b["acked"].as_bool() == Some(true),
-        None => false,
-    }
+    let state = pj(&dotgit, "onelane");
+    let quiet = |sid: &str| {
+        let bounce = pj(&pj(&state, "bounces"), &format!("{sid}.json"));
+        if !std::path::Path::new(&bounce).exists() {
+            return true;
+        }
+        match read_json(&bounce) {
+            Some(b) => b["resolved"].as_bool() == Some(true) || b["acked"].as_bool() == Some(true),
+            None => false,
+        }
+    };
+    quiet(&sid) && (!with_children || list_dir_names(&children_dir(&state, &sid)).iter().all(|n| quiet(n.trim_end_matches(".json"))))
 }
 
 pub fn prompt() -> i32 {
@@ -322,7 +385,10 @@ fn show_bounce(event: &str) -> i32 {
         return 0;
     }
     let data = stdin_json();
-    if quiet_without_git(&cwd_of(&data)) {
+    // A subagent's tool calls in the session worktree reach PostToolUse too, and it could take in a
+    // bounce meant for the session. So another subagent's bounce waits for the person's next prompt.
+    let with_children = event == "UserPromptSubmit";
+    if quiet_without_git(&cwd_of(&data), with_children) {
         return 0;
     }
     let w = match detect(&cwd_of(&data)) {
@@ -333,23 +399,51 @@ fn show_bounce(event: &str) -> i32 {
         Some(c) => c,
         None => return 0,
     };
-    let bounce = match read_json(&pj(&pj(&c.state_dir(), "bounces"), &format!("{}.json", w.sid))) {
-        Some(b) => b,
-        None => return 0,
+    let mut shown: Vec<(String, String, String)> = Vec::new(); // text, ack file, entry
+    let mut add = |w: &Wt, child: bool| {
+        if let Some((text, id)) = bounce_text(&c, w, child) {
+            shown.push((text, state_path(&c, "bounce-ack", &w.sid), id));
+        }
     };
-    if bounce["resolved"].as_bool() == Some(true) || bounce["acked"].as_bool() == Some(true) {
+    add(&w, false);
+    if with_children {
+        let dir = children_dir(&c.state_dir(), &w.sid);
+        for k in list_dir_names(&dir).iter().filter_map(|n| read_json(&pj(&dir, n))) {
+            let field = |key: &str| k[key].as_str().unwrap_or("").to_string();
+            let child = Wt { wt: field("wt"), main: w.main.clone(), sid: field("sid"), branch: field("branch") };
+            if sid_ok(&child.sid) {
+                add(&child, true);
+            }
+        }
+    }
+    if shown.is_empty() {
         return 0;
     }
+    let ctx = shown.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join("\n\n");
+    // Output first, ack second: a hook killed in between shows the bounce again next prompt.
+    println!("{}", json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}));
+    for (_, ack_path, id) in shown {
+        let _ = write_json_atomic(&ack_path, &json!({"entry_id": id, "ts": now()}));
+    }
+    0
+}
+
+/// What to tell the session about the bounce of worktree `w`, and the entry it is about. None when
+/// there is nothing new. `child`: `w` belongs to a subagent of the session, which has finished.
+fn bounce_text(c: &Cfg, w: &Wt, child: bool) -> Option<(String, String)> {
+    let bounce = read_json(&pj(&pj(&c.state_dir(), "bounces"), &format!("{}.json", w.sid)))?;
+    if bounce["resolved"].as_bool() == Some(true) || bounce["acked"].as_bool() == Some(true) {
+        return None;
+    }
     let id = bounce["entry_id"].as_str().unwrap_or("").to_string();
-    let ack_path = state_path(&c, "bounce-ack", &w.sid);
-    let ack = read_json(&ack_path).unwrap_or_else(|| json!({}));
+    let ack = read_json(&state_path(c, "bounce-ack", &w.sid)).unwrap_or_else(|| json!({}));
     if !id.is_empty() && ack["entry_id"].as_str() == Some(id.as_str()) {
-        return 0;
+        return None;
     }
     if let Some(h) = bounce["head"].as_str() {
         let cur = git_in(&w.wt, &["rev-parse", "HEAD"]);
         if cur.ok() && cur.text() != h {
-            return 0; // the session has moved past the bounced commit
+            return None; // the worktree has moved past the bounced commit
         }
     }
     let files: Vec<String> = bounce["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
@@ -365,6 +459,30 @@ fn show_bounce(event: &str) -> i32 {
     let reason = bounce["reason"].as_str().unwrap_or("unknown");
     let detail = bounce["detail"].as_str().map(|d| format!(" ({})", head_chars(d, 300))).unwrap_or_default();
     let fix = bounce["fix"].as_str().map(|f| format!("Lander's fix: {}\n\n", head_chars(f, 400))).unwrap_or_default();
+    if child {
+        let steps = match reason {
+            "merge_commit" => format!(
+                "The branch holds a merge commit, which the lander can't replay. Flatten it there:\n  cd \"{}\" && {}\n\
+                 Do not rebase: a rebase drops the merge commit and any work only it holds.",
+                w.wt,
+                crate::lander::FLATTEN.replace("{trunk}", &c.trunk)
+            ),
+            "gate_failed" => "Fix the failure there and commit.".to_string(),
+            _ => format!(
+                "Bring it up to date:\n  onelane wt sync --path \"{}\"\n  \
+                 # if it stops, resolve each file there, then: git add <file> && git rebase --continue",
+                w.wt
+            ),
+        };
+        let text = format!(
+            "LANDING BOUNCE for a subagent of this session: the commits on branch {} did not land on {}. Reason: {}{}.\nFiles:\n{}\n\n\
+             The subagent has finished, so fix it yourself in its worktree ({}).\n{}\n\
+             Then submit it again:\n  onelane lander submit --session {} --ref {} --wait\n\
+             Don't force anything onto {}, and don't commit in the main checkout.",
+            w.branch, c.trunk, reason, detail, file_list, w.wt, steps, w.sid, w.branch, c.trunk
+        );
+        return Some((text, id));
+    }
     let steps = if reason == "merge_commit" {
         format!(
             "This branch holds a merge commit, which the lander can't replay. Flatten it in this worktree ({}):\n  {}\n\
@@ -394,10 +512,7 @@ fn show_bounce(event: &str) -> i32 {
         steps,
         c.trunk
     );
-    // Output first, ack second: a hook killed in between shows the bounce again next prompt.
-    println!("{}", json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}));
-    let _ = write_json_atomic(&ack_path, &json!({"entry_id": id, "ts": now()}));
-    0
+    Some((ctx, id))
 }
 
 // ------------------------------------------------------------------ WorktreeCreate / WorktreeRemove

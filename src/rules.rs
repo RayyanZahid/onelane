@@ -127,6 +127,8 @@ pub fn may_delete_branch(branch: Answer, forced: bool) -> (r: bool)
 /// What the sweep does with one worktree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sweep {
+    /// It is kept ready for the next session, or a session is taking it.
+    Spare,
     /// Its session is running.
     Live,
     /// No process is recorded and it was used recently.
@@ -140,14 +142,17 @@ pub enum Sweep {
     Remove,
 }
 
-pub fn sweep(alive: Option<bool>, recent: bool, f: Facts) -> (r: Sweep)
+pub fn sweep(spare: bool, alive: Option<bool>, recent: bool, f: Facts) -> (r: Sweep)
     ensures
-        r is Remove ==> nothing_to_lose(f) && alive != Some(true) && !(alive is None && recent),
+        r is Remove ==> nothing_to_lose(f) && !spare && alive != Some(true) && !(alive is None && recent),
         // Nothing that may go is left behind for a person.
-        nothing_to_lose(f) && alive == Some(false) ==> r is Remove,
+        nothing_to_lose(f) && !spare && alive == Some(false) ==> r is Remove,
         // Only a branch that exists and has unlanded commits is submitted.
         r is Unlanded ==> f.branch == Some(Answer::No),
 {
+    if spare {
+        return Sweep::Spare;
+    }
     match alive {
         Some(true) => return Sweep::Live,
         None => if recent {
@@ -161,6 +166,38 @@ pub fn sweep(alive: Option<bool>, recent: bool, f: Facts) -> (r: Sweep)
         Some(Keep::StatusUnreadable) => Sweep::Unreadable,
         Some(Keep::BranchUnlanded) => Sweep::Unlanded,
         Some(_) => Sweep::OffBranch,
+    }
+}
+
+/// May the spare worktree be brought to trunk? That resets its branch and overwrites its files.
+///
+/// `own_branch`: it is a worktree of this repository, on the branch it was made with. `unused`: no
+/// session opened it and nobody edited a file that was copied into it.
+pub fn may_refresh_spare(own_branch: bool, unused: bool, f: Facts) -> (r: bool)
+    ensures
+        r <==> (own_branch && unused && f.exists && nothing_to_lose(f)),
+{
+    if own_branch && unused && f.exists {
+        match keep_reason(f) {
+            None => true,
+            Some(_) => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// May a session start in the spare? Only when it is clean and on trunk's commit.
+pub fn may_hand_out(clean: Answer, at_trunk: Answer) -> (r: bool)
+    ensures
+        r <==> (clean is Yes && at_trunk is Yes),
+{
+    match clean {
+        Answer::Yes => match at_trunk {
+            Answer::Yes => true,
+            _ => false,
+        },
+        _ => false,
     }
 }
 

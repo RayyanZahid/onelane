@@ -20,6 +20,38 @@ pub fn now_ns() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
+/// A time as UTC text, such as 2026-12-20T06:50:07.515+00:00.
+pub fn iso_utc(t: f64) -> String {
+    let ms = (t * 1000.0).round().max(0.0) as i64;
+    let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // Days since 1970 to a calendar date, counting years from March so a leap day comes last.
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let s = ms / 1000;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}+00:00", s / 3600, s / 60 % 60, s % 60, ms % 1000)
+}
+
+pub fn uuid4() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded from the operating system for each instance.
+    let mut bytes = [0u8; 16];
+    for chunk in bytes.chunks_mut(8) {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(now_ns());
+        h.write_u32(std::process::id());
+        chunk.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
 pub fn sleep(s: f64) {
     std::thread::sleep(Duration::from_secs_f64(if s > 0.0 { s } else { 0.0 }));
 }
@@ -383,6 +415,74 @@ pub fn shell(cmd: &str, env: &[(&str, String)], cwd: &str, timeout_s: f64) -> (i
     (code, String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Ctrl+C in a terminal reaches onelane and the claude it started. claude decides what it means, so
+/// onelane stays until claude ends. Otherwise the shell prompt would come back under a live session.
+#[cfg(windows)]
+pub fn outlive_ctrl_c() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(h: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+    extern "system" fn handled(event: u32) -> i32 {
+        i32::from(event <= 1) // CTRL_C_EVENT and CTRL_BREAK_EVENT
+    }
+    // A child does not inherit a handler function, so claude still sees the key.
+    unsafe {
+        SetConsoleCtrlHandler(handled, 1);
+    }
+}
+
+#[cfg(unix)]
+pub fn outlive_ctrl_c() {
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    extern "C" fn nothing(_: i32) {}
+    // exec resets a handled signal to its default, so claude still sees the key. An ignored one
+    // would stay ignored.
+    unsafe {
+        signal(2, nothing); // SIGINT
+        signal(3, nothing); // SIGQUIT
+    }
+}
+
+/// SHA-1 in hex. It only turns a name into a short stable id, and nothing here relies on it for safety.
+pub fn sha1_hex(text: &str) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = text.as_bytes().to_vec();
+    let bits = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..80 {
+            w[i] = if i < 16 {
+                u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]])
+            } else {
+                (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1)
+            };
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, x) in w.iter().enumerate() {
+            let (f, k) = match i / 20 {
+                0 => ((b & c) | (!b & d), 0x5A827999),
+                1 => (b ^ c ^ d, 0x6ED9EBA1),
+                2 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*x);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
 /// Start this same binary again as a background process that outlives the caller.
 pub fn spawn_detached(args: &[String], cwd: &str) -> Option<u32> {
     let exe = std::env::current_exe().ok()?;
@@ -435,18 +535,39 @@ pub struct Lock {
 
 impl Lock {
     pub fn acquire(path: &str) -> Option<Lock> {
+        Lock::try_open(path).ok().flatten()
+    }
+
+    /// None when another process holds the lock, and an error when the file can't be used at all.
+    ///
+    /// This is flock on Linux and macOS. On Windows it is LockFileEx over the whole range, so it also
+    /// excludes a program that locks only the first byte, as Python's msvcrt.locking does.
+    pub fn try_open(path: &str) -> Res<Option<Lock>> {
         let dir = parent(path);
         if !dir.is_empty() {
             let _ = std::fs::create_dir_all(&dir);
         }
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
-        if f.try_lock().is_err() {
-            return None;
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| format!("lock file {path}: {e}"))?;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("lock file {path}: {e}")),
         }
         let _ = f.set_len(0);
         let mut w = &f;
         let _ = w.write_all(format!("{}\n", std::process::id()).as_bytes());
-        Some(Lock { f })
+        Ok(Some(Lock { f }))
+    }
+
+    /// `try_open`, trying again for up to `timeout_s` while another process holds the lock.
+    pub fn wait_open(path: &str, timeout_s: f64) -> Res<Option<Lock>> {
+        let end = now() + timeout_s;
+        loop {
+            match Lock::try_open(path) {
+                Ok(None) if now() <= end => sleep(0.05),
+                r => return r,
+            }
+        }
     }
 
     /// Wait up to `timeout_s` for the lock. None when it stays held that long.
@@ -467,5 +588,23 @@ impl Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = self.f.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sha1_matches_the_standard() {
+        assert_eq!(super::sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(super::sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(super::sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    }
+
+    #[test]
+    fn times_are_written_as_utc() {
+        assert_eq!(super::iso_utc(0.0), "1970-01-01T00:00:00.000+00:00");
+        assert_eq!(super::iso_utc(951_782_400.5), "2000-02-29T00:00:00.500+00:00");
+        assert_eq!(super::iso_utc(1_797_749_407.49), "2026-12-20T06:50:07.490+00:00");
+        assert_eq!(super::iso_utc(1_798_761_599.9996), "2027-01-01T00:00:00.000+00:00");
     }
 }
