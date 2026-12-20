@@ -301,7 +301,24 @@ impl<'a> Lander<'a> {
             for e in &group {
                 seen.insert(s(e, "entry_id"));
             }
-            match self.land_group(group.clone()) {
+            // Another program may move the same trunk. Its lock is held from reading trunk to the
+            // refresh of the main checkout, and no longer, so it gets its turn between two lands.
+            let shared = match self.c.extra_lock.as_deref().map(|p| Lock::wait_open(p, 2.0)) {
+                None => Ok(None),
+                Some(Ok(None)) => {
+                    // Its turn. The entries stay queued and this does not count as a try.
+                    for e in &group {
+                        let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+                        cur["reason"] = json!("waiting_for_lock");
+                        cur["detail"] = json!(format!("another program holds {}", self.c.extra_lock.as_deref().unwrap_or("")));
+                        let _ = self.save(&cur);
+                        done.push(cur);
+                    }
+                    break;
+                }
+                Some(r) => r,
+            };
+            match shared.and_then(|_held| self.land_group(group.clone())) {
                 Ok(mut r) => done.append(&mut r),
                 Err(ex) => {
                     // A lander fault is never the session's fault: defer, do not bounce.
@@ -750,6 +767,9 @@ impl<'a> Lander<'a> {
     fn terminal(&self, e: &Value, state: &str, extra: Value) -> Value {
         let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
         if let Some(o) = cur.as_object_mut() {
+            // Why it had to wait says nothing about how it ended.
+            o.remove("reason");
+            o.remove("detail");
             if let Some(x) = extra.as_object() {
                 for (k, v) in x {
                     o.insert(k.clone(), v.clone());

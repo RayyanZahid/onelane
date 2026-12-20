@@ -1656,3 +1656,84 @@ fn a_spare_takes_new_copies_when_only_they_changed() {
     let path = assert_ready(&e, &spare(&e, "take"));
     assert_eq!(std::fs::read_to_string(path.join(".env")).unwrap(), "KEY=newer\n");
 }
+
+// ------------------------------------------------------------------ a lock shared with another program
+
+/// Takes the lock the way a Python program does: one byte with msvcrt on Windows, flock elsewhere.
+const PY_LOCK: &str = r#"
+import os, sys, time
+path, mode, out = sys.argv[1:4]
+f = open(path, "a+")
+def lock():
+    if os.name == "nt":
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+try:
+    lock()
+    got = "free"
+except OSError:
+    got = "held"
+open(out, "w").write(got)
+if mode == "hold":
+    end = time.time() + 30  # a failed test never says go
+    while not os.path.exists(out + ".go") and time.time() < end:
+        time.sleep(0.05)
+"#;
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !ready() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn python() -> &'static str {
+    let works = |p: &str| Command::new(p).args(["-c", "pass"]).status().map_or(false, |s| s.success());
+    ["python3", "python"].into_iter().find(|p| works(p)).expect("this test needs Python, to check the lock against another program")
+}
+
+#[test]
+fn the_extra_lock_keeps_onelane_and_a_python_lander_apart() {
+    let e = setup("extralock");
+    settings(&e, serde_json::json!({"extra_lock": ".git/other/lander.lock"}));
+    let lock = e.main.join(".git/other/lander.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let script = e.dir.join("lock.py");
+    std::fs::write(&script, PY_LOCK).unwrap();
+    let py = |mode: &str, out: &Path| {
+        let mut c = Command::new(python());
+        c.arg(&script).arg(&lock).arg(mode).arg(out);
+        c
+    };
+    let (sid, path) = session(&e, "cece0001");
+    commit(&path, "b.txt", "hello\n", "add b");
+
+    // Python holds it: nothing lands, and no try is used up.
+    let held = e.dir.join("held");
+    let mut other = py("hold", &held).spawn().unwrap();
+    wait_for("python to take the lock", || std::fs::read_to_string(&held).map_or(false, |t| !t.is_empty()));
+    assert_eq!(std::fs::read_to_string(&held).unwrap(), "free");
+    let before = git(&e.main, &["rev-parse", "main"]);
+    let (_, v) = onelane(&e, &["lander", "submit", "--session", &sid, "--ref", &format!("s/{sid}")]);
+    assert_eq!((&v["state"], &v["reason"]), (&Value::from("queued"), &Value::from("waiting_for_lock")), "{v}");
+    assert_eq!(git(&e.main, &["rev-parse", "main"]), before);
+    assert!(!e.main.join("b.txt").exists());
+
+    // onelane holds it: the gate command runs in the middle of a land, and Python is refused there.
+    std::fs::write(e.dir.join("held.go"), "").unwrap();
+    other.wait().unwrap();
+    let during = e.dir.join("during");
+    let gate = format!("{} \"{}\" \"{}\" try \"{}\"", python(), script.display(), lock.display(), during.display());
+    let (_, v) = submit(&e, &sid, &["--gate-cmd", &gate]);
+    assert_eq!((&v["state"], &v["tries"], &v["reason"]), (&Value::from("landed"), &Value::from(0), &Value::Null), "{v}");
+    assert_eq!(std::fs::read_to_string(&during).unwrap(), "held");
+
+    let after = e.dir.join("after");
+    assert!(py("try", &after).status().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&after).unwrap(), "free", "and it is free again after the land");
+}

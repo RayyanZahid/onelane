@@ -46,6 +46,8 @@ pub struct Cfg {
     pub events: Option<String>,
     pub event_fields: serde_json::Map<String, Value>,
     pub spare: bool,
+    /// A lock file another program holds while it moves trunk. The lander takes it for each land.
+    pub extra_lock: Option<String>,
 }
 
 fn strs(file: &Option<Value>, k: &str) -> Option<Vec<String>> {
@@ -160,6 +162,8 @@ impl Cfg {
         // A relative path is inside the main checkout, so every session writes the same file.
         let events = envs("ONELANE_EVENTS").or_else(|| fstr(&file, "events")).filter(|p| p != "0").map(|p| norm(&pj(&main, &p)));
 
+        let extra_lock = fstr(&file, "extra_lock").map(|p| norm(&pj(&main, &p)));
+
         Ok(Cfg {
             main,
             common,
@@ -201,6 +205,7 @@ impl Cfg {
             events,
             event_fields: file.as_ref().and_then(|f| f.get("event_fields")).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
             spare: fbool(&file, "spare").unwrap_or(false),
+            extra_lock,
         })
     }
 

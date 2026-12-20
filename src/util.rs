@@ -498,18 +498,39 @@ pub struct Lock {
 
 impl Lock {
     pub fn acquire(path: &str) -> Option<Lock> {
+        Lock::try_open(path).ok().flatten()
+    }
+
+    /// None when another process holds the lock, and an error when the file can't be used at all.
+    ///
+    /// This is flock on Linux and macOS. On Windows it is LockFileEx over the whole range, so it also
+    /// excludes a program that locks only the first byte, as Python's msvcrt.locking does.
+    pub fn try_open(path: &str) -> Res<Option<Lock>> {
         let dir = parent(path);
         if !dir.is_empty() {
             let _ = std::fs::create_dir_all(&dir);
         }
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).ok()?;
-        if f.try_lock().is_err() {
-            return None;
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| format!("lock file {path}: {e}"))?;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("lock file {path}: {e}")),
         }
         let _ = f.set_len(0);
         let mut w = &f;
         let _ = w.write_all(format!("{}\n", std::process::id()).as_bytes());
-        Some(Lock { f })
+        Ok(Some(Lock { f }))
+    }
+
+    /// `try_open`, trying again for up to `timeout_s` while another process holds the lock.
+    pub fn wait_open(path: &str, timeout_s: f64) -> Res<Option<Lock>> {
+        let end = now() + timeout_s;
+        loop {
+            match Lock::try_open(path) {
+                Ok(None) if now() <= end => sleep(0.05),
+                r => return r,
+            }
+        }
     }
 
     /// Wait up to `timeout_s` for the lock. None when it stays held that long.
