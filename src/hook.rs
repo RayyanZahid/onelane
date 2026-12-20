@@ -209,6 +209,7 @@ fn stop_in(data: &Value, w: Wt) -> i32 {
         Ok(c) => c,
         Err(e) => return tell_person(&e),
     };
+    wt::clear_stale_lock(&c, &w.wt);
     let st = git_in(&w.wt, &["status", "--porcelain"]);
     if !st.ok() {
         log(&c, json!({"event": "status-failed", "sid": w.sid, "error": st.err()}));

@@ -2031,3 +2031,65 @@ fn a_locked_worktree_is_kept() {
     git(&e.main, &["worktree", "unlock", &path.to_string_lossy()]);
     assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
 }
+
+#[test]
+fn only_a_stale_lock_of_our_own_is_cleared() {
+    let e = setup("headlock");
+    let (sid, path) = session(&e, "fa000008");
+    let lock = PathBuf::from(git(&path, &["rev-parse", "--absolute-git-dir"])).join("HEAD.lock");
+    let alive = format!("onelane {} 1\n", std::process::id());
+    for other in ["", "ref: refs/heads/main\n", alive.as_str()] {
+        std::fs::write(&lock, other).unwrap();
+        let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+        assert!(code == 1 && v["reason"].as_str().unwrap().contains("HEAD.lock"), "{other:?}: {v}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), other, "not ours to clear");
+        assert!(path.join("a.txt").is_file());
+    }
+    let mut gone = Command::new("git").arg("version").stdout(Stdio::null()).spawn().unwrap();
+    gone.wait().unwrap();
+    let left = format!("onelane {} 1\n", gone.id());
+    drop(gone); // Windows keeps the process known while a handle to it is open
+
+    // The session it blocked can commit again after its next Stop.
+    std::fs::write(&lock, &left).unwrap();
+    let (ps, ms) = hook_env(&e, &path);
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+    run(&e, &path, &["hook", "stop"], &env, Some(&serde_json::json!({"cwd": ps}).to_string()));
+    assert!(!lock.exists());
+
+    std::fs::write(&lock, &left).unwrap();
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!path.exists());
+}
+
+/// A git that first runs `script` whenever onelane calls `git worktree remove`.
+#[cfg(unix)]
+fn git_that_first(e: &Env, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
+    let dir = e.dir.join("shim");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = format!("#!/bin/sh\nREAL={}\ncase \"$*\" in *\"worktree remove\"*)\n{script};; esac\nexec $REAL \"$@\"\n", real.display());
+    std::fs::write(dir.join("git"), text).unwrap();
+    std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{path}", dir.display())
+}
+
+#[cfg(unix)]
+#[test]
+fn no_commit_can_be_made_after_the_last_look() {
+    for detached in [false, true] {
+        let e = setup("lastlook");
+        let (sid, path) = session(&e, "fa000009");
+        if detached {
+            git(&path, &["checkout", "-q", "--detach"]);
+        }
+        let (p, said) = (path.display(), e.dir.join("said"));
+        let env = git_that_first(&e, &format!("$REAL -C {p} commit -q --allow-empty -m late; echo $? > {}", said.display()));
+        let (code, out) = run(&e, &e.main, &["wt", "remove", "--session", &sid], &[("PATH", &env)], None);
+        assert_eq!(code, 0, "{out}");
+        assert_ne!(std::fs::read_to_string(&said).unwrap().trim(), "0", "the commit is refused, so its author knows");
+    }
+}
