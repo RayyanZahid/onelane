@@ -832,3 +832,237 @@ fn worktree_create_outside_onelane_does_what_claude_code_would() {
     assert_eq!(code, 0, "{out}");
     assert!(!path.exists());
 }
+
+// ------------------------------------------------------------------ no work is ever lost
+// Each case lost a commit in 0.4.0 (2026-12-20).
+
+/// The session merges trunk and puts a file in the merge commit that no plain commit holds.
+fn merge_with_own_work(e: &Env, path: &Path) {
+    commit(&e.main, "trunk.txt", "trunk\n", "trunk moves");
+    git(path, &["merge", "-q", "--no-commit", "--no-ff", "main"]);
+    commit(path, "only_in_merge.txt", "resolution\n", "merge main, with a fix in the merge");
+}
+
+#[test]
+fn work_that_only_a_merge_commit_holds_is_kept_and_can_land() {
+    let e = setup("merge");
+    let (sid, path) = session(&e, "d0d00001");
+    merge_with_own_work(&e, &path);
+    assert_eq!(git(&path, &["cherry", "main", "HEAD"]), "", "git cherry does not see it, which is the trap");
+
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["reason"].as_str().unwrap().starts_with("unlanded"), "{v}");
+
+    commit(&e.main, "trunk2.txt", "again\n", "trunk moves again");
+    let (code, v) = onelane(&e, &["wt", "sync", "--path", &path.to_string_lossy()]);
+    assert_eq!(code, 1);
+    assert_eq!(v["step"], "merge_commit", "a rebase would drop the merge: {v}");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["reason"], "merge_commit", "{v}");
+    assert!(path.join("only_in_merge.txt").is_file());
+
+    // The steps the bounce names keep the work, and the result lands.
+    git(&path, &["merge", "-q", "main"]);
+    let base = git(&path, &["merge-base", "HEAD", "main"]);
+    git(&path, &["reset", "-q", "--soft", &base]);
+    git(&path, &["commit", "-q", "-m", "flattened"]);
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert!(e.main.join("only_in_merge.txt").is_file());
+    assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+}
+
+#[test]
+fn the_hooks_submit_a_merge_and_keep_its_worktree() {
+    let e = setup("mergehook");
+    let (sid, path) = session(&e, "d0d00002");
+    merge_with_own_work(&e, &path);
+    commit(&e.main, "trunk2.txt", "again\n", "trunk moves again"); // so it cannot simply fast-forward
+    let (ps, ms) = hook_env(&e, &path);
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str()), ("ONELANE_CLAUDE_SESSION_ID", "own")];
+    let input = serde_json::json!({"cwd": ps, "session_id": "own", "reason": "other"}).to_string();
+    run(&e, &path, &["hook", "stop"], &env, Some(&input));
+    let bounce = e.main.join(".git").join("onelane").join("bounces").join(format!("{sid}.json"));
+    let t0 = Instant::now();
+    while !bounce.is_file() && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (_, shown) = run(&e, &path, &["hook", "prompt"], &env, Some(&input));
+    assert!(shown.contains("merge_commit") && !shown.contains("onelane wt sync"), "never advise a rebase here: {shown}");
+    run(&e, &path, &["hook", "session-end"], &env, Some(&input));
+    std::thread::sleep(Duration::from_secs(7)); // the remove worker waits 5 s first
+    assert!(path.join("only_in_merge.txt").is_file(), "the session's exit kept the work");
+}
+
+#[test]
+fn commits_on_a_detached_head_are_kept_and_a_forced_remove_rescues_them() {
+    for drop_branch in [false, true] {
+        let e = setup("detached");
+        let (sid, path) = session(&e, "d0d00003");
+        git(&path, &["checkout", "-q", "--detach"]);
+        commit(&path, "d.txt", "detached work\n", "detached work");
+        let head = git(&path, &["rev-parse", "HEAD"]);
+        if drop_branch {
+            git(&e.main, &["branch", "-q", "-D", &format!("s/{sid}")]);
+        }
+        let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+        assert_eq!(code, 1, "{v}");
+        assert!(v["reason"].as_str().unwrap().contains(&head[..8]), "{v}");
+        let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid, "--force"]);
+        assert_eq!(code, 0, "{v}");
+        assert!(!path.exists());
+        assert!(git(&e.main, &["for-each-ref", "--contains", &head, "refs/rescue"]).contains(&head), "{v}");
+    }
+}
+
+#[test]
+fn a_worktree_git_cannot_read_is_kept() {
+    let e = setup("unreadable");
+    let (sid, path) = session(&e, "d0d00004");
+    std::fs::write(path.join("u.txt"), "untracked work\n").unwrap();
+    std::fs::write(Path::new(&git(&path, &["rev-parse", "--absolute-git-dir"])).join("index"), "garbage").unwrap();
+    let (code, out) = run(&e, &e.main, &["wt", "remove", "--session", &sid], &[("ONELANE_NO_KEEP", "1")], None);
+    assert_eq!(code, 1);
+    assert!(out.contains("status unreadable"), "{out}");
+    assert!(path.join("u.txt").is_file());
+}
+
+#[test]
+fn a_land_that_was_never_written_down_is_not_bounced() {
+    // The lander died after moving trunk and before recording it, and trunk then changed the same line.
+    let e = setup("crash");
+    let (sid, path) = session(&e, "d0d00005");
+    commit(&path, "a.txt", "one\nSESSION\nthree\n", "session edit");
+    commit(&e.main, "other.txt", "x\n", "trunk moves");
+    git(&e.main, &["cherry-pick", &format!("s/{sid}")]);
+    commit(&e.main, "a.txt", "one\nLATER\nthree\n", "a later edit of the same line");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    assert_eq!(std::fs::read_to_string(e.main.join("a.txt")).unwrap(), "one\nLATER\nthree\n");
+}
+
+#[test]
+fn the_secret_gate_reads_files_marked_binary() {
+    let e = setup("binsecret");
+    commit(&e.main, ".gitattributes", "*.cfg binary\n", "mark cfg files binary");
+    let (sid, path) = session(&e, "d0d00006");
+    let token = format!("{}{}", "ghp_", "a".repeat(36));
+    commit(&path, "x.cfg", &format!("token = {token}\n"), "add config");
+    let (_, v) = submit(&e, &sid, &[]);
+    assert_eq!(v["reason"], "gate_failed", "{v}");
+}
+
+/// Is this file in any ref, in any worktree's commit, or on a worktree's disk?
+fn findable(e: &Env, token: &str) -> bool {
+    let mut tips: Vec<String> = git(&e.main, &["for-each-ref", "--format=%(objectname)"]).lines().map(|x| x.to_string()).collect();
+    for line in git(&e.main, &["worktree", "list", "--porcelain"]).lines() {
+        if let Some(h) = line.strip_prefix("HEAD ") {
+            tips.push(h.to_string());
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if Path::new(p).join(token).is_file() {
+                return true;
+            }
+        }
+    }
+    tips.sort();
+    tips.dedup();
+    tips.iter().any(|t| !git(&e.main, &["ls-tree", "--name-only", t, "--", token]).is_empty())
+}
+
+/// Random sessions against a real git. Every piece of work is a file with its own name, so "nothing
+/// is lost" means every name can still be found after every step. ONELANE_FUZZ_SEEDS sets how many.
+#[test]
+fn random_sessions_never_lose_work() {
+    let seeds: u64 = std::env::var("ONELANE_FUZZ_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let first: u64 = std::env::var("ONELANE_FUZZ_FIRST").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (mut removed, mut landed, mut refused) = (0, 0, 0);
+    for seed in first..first + seeds {
+        let e = setup("random");
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut pick = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let mut tokens: Vec<String> = Vec::new();
+        let mut log: Vec<String> = Vec::new();
+        for step in 0..28 {
+            let sid = format!("ab{:06}", pick(2));
+            let path = e.root.join(&sid);
+            if !path.is_dir() {
+                session(&e, &sid);
+            }
+            let file = format!("w{seed}_{step}.txt");
+            // A command that git refuses in the current state is part of the test, so its failure is fine.
+            let try_git = |dir: &Path, args: &[&str]| {
+                let mut c = Command::new("git");
+                c.arg("-C").arg(dir).args(args).stdout(Stdio::null()).stderr(Stdio::null());
+                c.status().map(|s| s.success()).unwrap_or(false)
+            };
+            let act = pick(13);
+            log.push(format!("{step}: {sid} action {act}"));
+            match act {
+                0 | 1 | 2 => {
+                    commit(&path, &file, "work\n", "work");
+                    tokens.push(file);
+                }
+                3 => {
+                    commit(&e.main, &file, "trunk\n", "trunk work");
+                    tokens.push(file);
+                }
+                4 => {
+                    if try_git(&path, &["merge", "-q", "--no-commit", "--no-ff", "main"]) {
+                        commit(&path, &file, "merge\n", "merge with its own work");
+                        tokens.push(file);
+                    }
+                }
+                5 => {
+                    try_git(&path, &["checkout", "-q", "--detach"]);
+                }
+                6 => {
+                    // Back onto the session branch, only when that drops nothing from it.
+                    let own = format!("s/{sid}");
+                    let exists = try_git(&e.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{own}")]);
+                    if !exists || try_git(&path, &["merge-base", "--is-ancestor", &own, "HEAD"]) {
+                        try_git(&path, &["checkout", "-q", "-B", &own]);
+                    }
+                }
+                7 => {
+                    // Delete the branch, as a person tidying up might. Only when the worktree still holds it.
+                    if try_git(&path, &["symbolic-ref", "-q", "HEAD"]) && try_git(&path, &["checkout", "-q", "--detach"]) {
+                        let _ = try_git(&e.main, &["branch", "-q", "-D", &format!("s/{sid}")]);
+                    }
+                }
+                8 => {
+                    std::fs::write(path.join(&file), "not committed\n").unwrap();
+                    tokens.push(file);
+                }
+                9 => {
+                    let (_, out) = run(&e, &path, &["lander", "submit", "--session", &sid, "--wait", "--max-tries", "1"], &[], None);
+                    landed += out.contains("\"state\":\"landed\"") as u32;
+                }
+                10 => {
+                    run(&e, &path, &["wt", "sync", "--path", &path.to_string_lossy()], &[], None);
+                    try_git(&path, &["rebase", "--abort"]);
+                }
+                11 => {
+                    let (code, _) = onelane(&e, &["wt", "remove", "--session", &sid]);
+                    if code == 0 { removed += 1 } else { refused += 1 }
+                }
+                _ => {
+                    run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+                }
+            }
+            for t in &tokens {
+                assert!(findable(&e, t), "seed {seed}: {t} is gone\n{}", log.join("\n"));
+            }
+        }
+    }
+    eprintln!("{seeds} seeds: {removed} removed, {landed} landed, {refused} refused");
+    if seeds >= 6 {
+        assert!(removed > 0 && landed > 0 && refused > 0, "the run must reach removals, lands and refusals");
+    }
+}

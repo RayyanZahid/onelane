@@ -1,0 +1,225 @@
+//! The decisions that could lose a session's work, with no git, files or clock in them.
+//!
+//! Verus proves the `ensures` clauses below, and the program calls these same functions, so the
+//! code that was proven is the code that runs. `proofs/prove.sh` runs the proof and then plants
+//! one break at a time to show the proof refuses it.
+//!
+//! What this does not prove: that git answered truthfully, or that the caller asked git the right
+//! question. `tests/` covers that side with a real git.
+
+use vstd::prelude::*;
+
+verus! {
+
+/// What git told us. `Unknown` means the command failed, and it never counts as a yes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// Is everything a commit holds on trunk?
+///
+/// `has_merge`: the commits trunk lacks include a merge. `git cherry` skips merges without a word,
+/// so work that only a merge holds would read as landed. `all_replayed`: `git cherry` found every
+/// other commit on trunk by its patch.
+pub fn landed(ancestor: Answer, has_merge: Answer, all_replayed: Answer) -> (r: Answer)
+    ensures
+        r is Yes <==> (ancestor is Yes || (ancestor is No && has_merge is No && all_replayed is Yes)),
+{
+    match ancestor {
+        Answer::Yes => Answer::Yes,
+        Answer::Unknown => Answer::Unknown,
+        Answer::No => match has_merge {
+            Answer::Yes => Answer::No,
+            Answer::Unknown => Answer::Unknown,
+            Answer::No => all_replayed,
+        },
+    }
+}
+
+/// What is known about one worktree.
+#[derive(Clone, Copy, Debug)]
+pub struct Facts {
+    /// The folder is on disk.
+    pub exists: bool,
+    /// `git status` lists nothing.
+    pub clean: Answer,
+    /// git knows which commit the worktree is on.
+    pub head_known: bool,
+    /// That commit is landed.
+    pub head: Answer,
+    /// The worktree's branch is landed. None when the branch does not exist.
+    pub branch: Option<Answer>,
+}
+
+/// Deleting this worktree and its branch loses nothing.
+pub open spec fn nothing_to_lose(f: Facts) -> bool {
+    &&& f.exists ==> f.clean is Yes && f.head_known
+    &&& f.head_known ==> f.head is Yes
+    &&& f.branch matches Some(b) ==> b is Yes
+}
+
+/// Why a worktree stays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keep {
+    Dirty,
+    StatusUnreadable,
+    BranchUnlanded,
+    BranchUnknown,
+    HeadUnlanded,
+    HeadUnknown,
+}
+
+/// None means the worktree may go. Anything unclear keeps it.
+pub fn keep_reason(f: Facts) -> (r: Option<Keep>)
+    ensures
+        r is None <==> nothing_to_lose(f),
+        // The reason given is the true one: the sweep acts on it.
+        r == Some(Keep::Dirty) ==> f.exists && f.clean is No,
+        r == Some(Keep::BranchUnlanded) ==> f.branch == Some(Answer::No),
+{
+    if f.exists {
+        match f.clean {
+            Answer::No => return Some(Keep::Dirty),
+            Answer::Unknown => return Some(Keep::StatusUnreadable),
+            Answer::Yes => {},
+        }
+    }
+    match f.branch {
+        Some(Answer::No) => return Some(Keep::BranchUnlanded),
+        Some(Answer::Unknown) => return Some(Keep::BranchUnknown),
+        _ => {},
+    }
+    if f.head_known {
+        match f.head {
+            Answer::Yes => None,
+            Answer::No => Some(Keep::HeadUnlanded),
+            Answer::Unknown => Some(Keep::HeadUnknown),
+        }
+    } else if f.exists {
+        Some(Keep::HeadUnknown)
+    } else {
+        None
+    }
+}
+
+/// A forced removal deletes the folder whatever it holds. A commit that is not proven landed gets
+/// a rescue ref first, so it stays findable.
+pub fn needs_rescue(head_known: bool, head: Answer) -> (r: bool)
+    ensures
+        r <==> (head_known && !(head is Yes)),
+{
+    match head {
+        Answer::Yes => false,
+        _ => head_known,
+    }
+}
+
+/// A branch is deleted only when its commits are proven landed, or a person forced it.
+pub fn may_delete_branch(branch: Answer, forced: bool) -> (r: bool)
+    ensures
+        r <==> (forced || branch is Yes),
+{
+    match branch {
+        Answer::Yes => true,
+        _ => forced,
+    }
+}
+
+/// What the sweep does with one worktree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sweep {
+    /// Its session is running.
+    Live,
+    /// No process is recorded and it was used recently.
+    Recent,
+    Dirty,
+    Unreadable,
+    /// The branch holds commits trunk lacks: the lander gets them.
+    Unlanded,
+    /// Commits sit outside the session's branch, or git cannot say. A person decides.
+    OffBranch,
+    Remove,
+}
+
+pub fn sweep(alive: Option<bool>, recent: bool, f: Facts) -> (r: Sweep)
+    ensures
+        r is Remove ==> nothing_to_lose(f) && alive != Some(true) && !(alive is None && recent),
+        // Nothing that may go is left behind for a person.
+        nothing_to_lose(f) && alive == Some(false) ==> r is Remove,
+        // Only a branch that exists and has unlanded commits is submitted.
+        r is Unlanded ==> f.branch == Some(Answer::No),
+{
+    match alive {
+        Some(true) => return Sweep::Live,
+        None => if recent {
+            return Sweep::Recent;
+        },
+        Some(false) => {},
+    }
+    match keep_reason(f) {
+        None => Sweep::Remove,
+        Some(Keep::Dirty) => Sweep::Dirty,
+        Some(Keep::StatusUnreadable) => Sweep::Unreadable,
+        Some(Keep::BranchUnlanded) => Sweep::Unlanded,
+        Some(_) => Sweep::OffBranch,
+    }
+}
+
+/// What the Stop hook does at the end of a turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    /// Ask the session to commit.
+    Block,
+    Submit,
+    Quiet,
+}
+
+/// `blocked_already`: this turn was blocked once, so a second block would loop.
+/// `handled`: this exact commit was already submitted and answered.
+pub fn stop(clean: Answer, blocked_already: bool, head: Answer, handled: bool) -> (r: Stop)
+    ensures
+        // Committed work that is not proven landed is always handed to the lander once.
+        r is Submit <==> (clean is Yes && !(head is Yes) && !handled),
+        r is Block <==> (clean is No && !blocked_already),
+{
+    match clean {
+        Answer::No => if blocked_already {
+            Stop::Quiet
+        } else {
+            Stop::Block
+        },
+        Answer::Unknown => Stop::Quiet,
+        Answer::Yes => match head {
+            Answer::Yes => Stop::Quiet,
+            _ => if handled {
+                Stop::Quiet
+            } else {
+                Stop::Submit
+            },
+        },
+    }
+}
+
+/// May an entry that could not land now be tried again? Otherwise it bounces.
+pub fn may_retry(tries_so_far: u64, max_tries: u64) -> (r: bool)
+    ensures
+        r <==> tries_so_far + 1 < max_tries,
+{
+    tries_so_far < max_tries && max_tries - tries_so_far > 1
+}
+
+/// An entry may be recorded as landed, and its wip ref deleted, only when trunk holds its commit.
+pub fn may_record_landed(on_trunk: Answer) -> (r: bool)
+    ensures
+        r <==> on_trunk is Yes,
+{
+    match on_trunk {
+        Answer::Yes => true,
+        _ => false,
+    }
+}
+
+} // verus!

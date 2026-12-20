@@ -13,12 +13,19 @@
 //! The lander never pushes.
 
 use crate::config::Cfg;
+use crate::rules::Answer;
 use crate::secrets;
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
 const MAX_CAS_TRIES: usize = 3;
+
+/// Turn a branch that holds a merge commit into one plain commit with the same files. The reset goes
+/// to the trunk commit that was merged, so a trunk that moves in between is never undone.
+pub const FLATTEN: &str = "git merge {trunk} && git reset --soft \"$(git merge-base HEAD {trunk})\" && git commit";
+/// How `replay` marks a commit it cannot replay. A file name never starts this way in its list.
+const NOT_LINEAR: &str = "(commit ";
 
 pub fn s(e: &Value, k: &str) -> String {
     e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
@@ -356,7 +363,7 @@ impl<'a> Lander<'a> {
             let ps: Vec<&str> = parts[3].split_whitespace().collect();
             if ps.len() != 1 {
                 let short = head_chars(c, 8);
-                return Ok((None, vec![format!("(commit {short} is a merge or a root commit: rebase the branch linear and resubmit)")]));
+                return Ok((None, vec![format!("{NOT_LINEAR}{short} is a merge or a root commit: flatten the branch into plain commits and resubmit)")]));
             }
             let msg = self.g(&["log", "-1", "--format=%B", c]).stdout;
             let mb = format!("--merge-base={}", ps[0]);
@@ -404,7 +411,15 @@ impl<'a> Lander<'a> {
         let mut hits: Vec<String> = Vec::new();
         for file in &changed {
             let o = self.g(&["cat-file", "-p", &format!("{cand}:{file}")]);
-            if !o.ok() || o.stdout.iter().take(8192).any(|b| *b == 0) {
+            if !o.ok() {
+                // A submodule's commit is not in this repository. Anything else unreadable stops the land.
+                let mode = self.go(&["ls-tree", cand, "--", file])?;
+                if mode.starts_with("160000 ") {
+                    continue;
+                }
+                return Err(format!("could not read {file} from the candidate: {}", o.err()));
+            }
+            if o.stdout.iter().take(8192).any(|b| *b == 0) {
                 continue;
             }
             for (i, line) in o.raw().lines().enumerate() {
@@ -424,9 +439,12 @@ impl<'a> Lander<'a> {
         }
 
         if self.c.secret_scan {
-            let o = self.g(&["diff", "--unified=0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR", base, cand]);
+            let o = self.g(&["diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--diff-filter=ACMR", base, cand]);
+            if !o.ok() {
+                return Err(format!("secret scan: git diff failed: {}", o.err())); // unread is not clean
+            }
             for line in o.raw().lines() {
-                if line.starts_with('+') && !line.starts_with("+++") {
+                if line.starts_with('+') && !line.starts_with("+++ ") {
                     if let Some(kind) = secrets::find(&line[1..]) {
                         return Ok((false, format!("secret scan: the added lines hold what looks like {kind}")));
                     }
@@ -630,6 +648,16 @@ impl<'a> Lander<'a> {
                 let mb = self.go(&["merge-base", &tip, &head])?;
                 let (new, conflicts) = if mb == tip { (Some(head.clone()), Vec::new()) } else { self.replay(&tip, &mb, &head)? };
                 match new {
+                    // A lander that died after moving trunk and before writing it down leaves the entry
+                    // queued. Trunk may have changed the same lines since, so the replay conflicts
+                    // although the work is there.
+                    None if crate::wt::landed_commit(self.c, &head) == Answer::Yes => {
+                        results.push(self.landed(e, &old, Vec::new(), t_start, 0.0, 1, Some("already on trunk")));
+                    }
+                    None if conflicts.first().map_or(false, |x| x.starts_with(NOT_LINEAR)) => {
+                        let detail = conflicts[0].trim_matches(|ch| ch == '(' || ch == ')').to_string();
+                        results.push(self.bounce(e, "merge_commit", Vec::new(), &detail, t_start, 0.0))
+                    }
                     None => results.push(self.bounce(e, "conflict", conflicts, "textual conflict with trunk", t_start, 0.0)),
                     Some(n) => {
                         let ch = self.changed(&tip, &n)?;
@@ -726,6 +754,10 @@ impl<'a> Lander<'a> {
         if let Some(n) = note {
             extra["note"] = json!(n);
         }
+        let on_trunk = if self.is_ancestor(sha, &self.c.trunk_ref()) { Answer::Yes } else { Answer::Unknown };
+        if !crate::rules::may_record_landed(on_trunk) {
+            return self.defer(e, "internal", Vec::new(), &format!("{sha} is not on {} after the land", self.c.trunk));
+        }
         let r = self.terminal(e, "landed", extra);
         self.del_wip(e);
         self.resolve_bounce(e);
@@ -765,6 +797,9 @@ impl<'a> Lander<'a> {
 
     fn bounce_fix(&self, sid: &str, reason: &str) -> String {
         let resubmit = format!("onelane lander submit --session {sid}");
+        if reason == "merge_commit" {
+            return format!("in the session worktree: {} && {resubmit}", FLATTEN.replace("{trunk}", &self.c.trunk));
+        }
         if ["conflict", "main_dirty_overlap", "ref_gone", "internal"].contains(&reason) {
             return format!(
                 "in the session worktree: onelane wt sync && {resubmit}   (if the rebase stops: resolve, `git rebase --continue`, \
@@ -789,7 +824,7 @@ impl<'a> Lander<'a> {
     fn defer(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str) -> Value {
         let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
         let tries = u(&cur, "tries") + 1;
-        if tries >= self.c.max_tries as u64 {
+        if !crate::rules::may_retry(tries - 1, self.c.max_tries as u64) {
             cur["tries"] = json!(tries);
             let _ = self.save(&cur);
             return self.bounce(&cur, reason, files, detail, now(), 0.0);
