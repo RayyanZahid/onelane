@@ -18,6 +18,16 @@ use std::path::Path;
 /// A take that takes longer than this has died.
 const CLAIM_S: f64 = 600.0;
 
+/// Held only while the record is read and moved away, or written. `spare.lock` is held for as long
+/// as a spare takes to make, so a start can't wait for that one.
+fn record_lock(c: &Cfg) -> String {
+    pj(&c.state_dir(), "spare-take.lock")
+}
+
+fn gone(path: &str) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn record_path(c: &Cfg) -> String {
     pj(&c.state_dir(), "spare.json")
 }
@@ -78,17 +88,28 @@ fn none(why: &str) -> Value {
 
 pub fn take(c: &Cfg) -> Res<Value> {
     let rec = record_path(c);
-    match read_json(&rec) {
+    if gone(&rec) {
+        return Ok(none("there is no spare"));
+    }
+    // The lock decides between sessions that start at once. A rename can't, because on Windows two
+    // processes can both rename the same file and both be told that it worked.
+    let lock = match Lock::wait_open(&record_lock(c), 2.0)? {
+        Some(l) => l,
+        None => return Ok(none("other sessions are taking a spare")),
+    };
+    let s = match read_json(&rec) {
         None => return Ok(none("there is no spare")),
         Some(s) if s["blocked"].is_string() => return Ok(json!({"ok": true, "session": null, "why": s["blocked"], "blocked": true})),
-        _ => {}
-    }
-    // The rename decides between two sessions that start at once.
+        Some(s) => s,
+    };
     let mine = format!("{rec}.take.{}.{}", now_ns(), std::process::id());
     if std::fs::rename(&rec, &mine).is_err() {
-        return Ok(none("another session took it"));
+        return Ok(none("the record of the spare could not be moved"));
     }
-    let r = read_json(&mine).ok_or_else(|| "the record of the spare is unreadable".to_string()).and_then(|s| hand_out(c, &s));
+    // An older onelane takes without the lock, so check that the record really moved to us.
+    let moved = gone(&rec) && read_json(&mine).as_ref() == Some(&s);
+    drop(lock);
+    let r = if moved { hand_out(c, &s) } else { Ok(none("another session took it")) };
     let _ = std::fs::remove_file(&mine);
     r
 }
@@ -173,7 +194,9 @@ pub fn fill(c: &Cfg) -> Res<Value> {
             head_chars(&st.text().lines().map(|l| l.trim()).collect::<Vec<_>>().join(", "), 300)
         ));
     }
+    let lock = Lock::wait_open(&record_lock(c), 60.0)?.ok_or("the record of the spare stayed locked")?;
     write_json_atomic(&record_path(c), &s)?;
+    drop(lock);
     if !usable {
         return Ok(json!({"ok": false, "sid": s["sid"], "reason": s["blocked"]}));
     }

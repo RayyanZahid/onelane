@@ -1481,6 +1481,71 @@ fn a_spare_is_taken_once_and_is_at_trunk() {
 }
 
 #[test]
+fn many_takers_at_once_never_share_a_spare() {
+    let e = setup("sparerace");
+    let sid = spare(&e, "fill")["made"].as_str().unwrap().to_string();
+    let state = e.main.join(".git").join("onelane");
+    let files = [state.join("spare.json"), state.join("worktrees").join(format!("{sid}.json"))];
+    let unused = files.each_ref().map(|f| std::fs::read(f).unwrap());
+    let mut wrong = Vec::new();
+    let rounds = 60;
+    for round in 0..rounds {
+        // Put the same spare back as it was, which is much quicker than making one each time.
+        for (f, text) in files.iter().zip(&unused) {
+            std::fs::write(f, text).unwrap();
+        }
+        let gate = std::sync::Barrier::new(8);
+        let got = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        let (_, out) = run(&e, &e.main, &["wt", "spare", "take"], &[], None);
+                        serde_json::from_str::<Value>(out.trim()).is_ok_and(|v| v["session"].is_string())
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).filter(|got| *got).count()
+        });
+        if got != 1 {
+            wrong.push((round, got));
+        }
+    }
+    assert!(wrong.is_empty(), "exactly one of 8 takers gets the spare; in {} of {rounds} rounds it was not so (round, takers that got it): {wrong:?}", wrong.len());
+}
+
+#[test]
+fn a_spare_changes_hands_only_under_its_lock() {
+    let e = setup("sparelock");
+    let state = e.main.join(".git").join("onelane");
+    let record = state.join("spare.json");
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(state.join("spare-take.lock")).unwrap();
+
+    lock.lock().unwrap();
+    std::thread::scope(|s| {
+        let fill = s.spawn(|| spare(&e, "fill"));
+        let t0 = Instant::now();
+        while !std::fs::read_dir(state.join("worktrees")).is_ok_and(|mut d| d.next().is_some()) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let early = record.exists();
+        lock.unlock().unwrap();
+        let made = fill.join().unwrap();
+        assert!(!early, "fill writes no record while a take is going on");
+        assert!(made["made"].is_string(), "{made}");
+    });
+    assert!(record.is_file());
+
+    lock.lock().unwrap();
+    let v = spare(&e, "take");
+    let left = record.is_file();
+    lock.unlock().unwrap();
+    assert!(v["session"].is_null() && left, "no lock, no spare: {v}");
+    assert_ready(&e, &spare(&e, "take"));
+}
+
+#[test]
 fn a_spare_that_holds_work_or_was_used_is_not_handed_out() {
     let e = setup("sparework");
     std::fs::write(e.main.join(".env"), "KEY=1\n").unwrap();

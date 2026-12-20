@@ -480,6 +480,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `worktrees/<session>.json` | what onelane knows about each worktree |
 | `ports.json` | which session holds which block of ports |
 | `spare.json`, `spare.lock` | the spare worktree, and the lock held while one is made |
+| `spare-take.lock` | held for a moment while a session takes the spare, so only one gets it |
 | `worktree.lock` | held while git adds or removes a worktree |
 | `timings.jsonl` | one line per finished submission |
 | `made.jsonl` | what each removed session committed and kept |
