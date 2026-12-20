@@ -236,8 +236,10 @@ impl<'a> Lander<'a> {
         self.event("git.submit", &e, now() - t0, &head, None, None, json!({"entry_id": e["entry_id"], "ref": e["ref"]}));
         if let Some(trunk) = self.rev(&self.c.trunk_ref()) {
             if self.is_ancestor(&head, &trunk) {
-                self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
-                self.del_wip(&e);
+                let (_, saved) = self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
+                if rules::may_drop_wip(Answer::Yes, saved) {
+                    self.del_wip(&e);
+                }
             }
         }
         self.finish_submit(e, wait, timeout, lock_wait, t0)
@@ -643,7 +645,8 @@ impl<'a> Lander<'a> {
             &G { cwd: Some(&self.c.main), env: vec![("LC_ALL", "C".to_string())], ..Default::default() },
         );
         let err = p.both();
-        if p.ok() && self.rev(&self.c.trunk_ref()).as_deref() == Some(new) {
+        // git moves trunk last, so trunk says whether it landed, whatever git said about itself.
+        if self.is_ancestor(new, &self.c.trunk_ref()) {
             return ("ok", Vec::new(), String::new());
         }
         if err.contains("would be overwritten") {
@@ -815,9 +818,18 @@ impl<'a> Lander<'a> {
             let mut members: Vec<(Value, String, Vec<String>)> = Vec::new();
             for e in &group {
                 let head = s(e, "head");
-                if self.rev(&head).is_none() {
+                let exists = match self.g(&["cat-file", "-e", &head]).code {
+                    0 => Answer::Yes,
+                    1 => Answer::No,
+                    _ => Answer::Unknown,
+                };
+                if rules::may_say_gone(exists) {
+                    // `bounce` records it as landed when trunk holds it under another id.
                     results.push(self.bounce(e, "ref_gone", Vec::new(), "submitted commit no longer exists", t_start, 0.0));
                     continue;
+                }
+                if exists == Answer::Unknown {
+                    return Err("git could not say whether the submitted commit exists".to_string());
                 }
                 if self.is_ancestor(&head, &tip) {
                     members.push((e.clone(), tip.clone(), Vec::new()));
@@ -952,7 +964,8 @@ impl<'a> Lander<'a> {
         let _ = self.g(&["update-ref", "-d", &format!("refs/heads/{}", s(e, "ref")), &s(e, "head")]);
     }
 
-    fn terminal(&self, e: &Value, state: &str, extra: Value) -> Value {
+    /// Returns the entry, and whether it is saved.
+    fn terminal(&self, e: &Value, state: &str, extra: Value) -> (Value, bool) {
         let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
         if let Some(o) = cur.as_object_mut() {
             // Why it had to wait says nothing about how it ended.
@@ -967,13 +980,13 @@ impl<'a> Lander<'a> {
             o.insert("t_end".to_string(), json!(now()));
             o.remove("next_try_at");
         }
-        let _ = self.save(&cur);
+        let saved = self.save(&cur).is_ok();
         let mut row = serde_json::Map::new();
         for k in ["entry_id", "state", "reason", "sha", "t_submit", "t_start", "t_end", "gate_s", "batch_size", "tries"] {
             row.insert(k.to_string(), cur.get(k).cloned().unwrap_or(Value::Null));
         }
         append_line(&pj(&self.state, "timings.jsonl"), &Value::Object(row).to_string());
-        cur
+        (cur, saved)
     }
 
     fn landed(&self, e: &Value, sha: &str, files: Vec<String>, t_start: f64, gate_s: f64, batch_size: usize, note: Option<&str>) -> Value {
@@ -986,8 +999,10 @@ impl<'a> Lander<'a> {
         if !crate::rules::may_record_landed(on_trunk) {
             return self.defer(e, "internal", Vec::new(), &format!("{sha} is not on {} after the land", self.c.trunk));
         }
-        let r = self.terminal(e, "landed", extra);
-        self.del_wip(e);
+        let (r, saved) = self.terminal(e, "landed", extra);
+        if rules::may_drop_wip(on_trunk, saved) {
+            self.del_wip(e);
+        }
         self.resolve_bounce(e);
         let waited = t_start - f(e, "t_submit");
         self.event("git.land", e, f(&r, "t_end") - f(e, "t_submit"), sha, Some(n_files), None,
@@ -1001,14 +1016,18 @@ impl<'a> Lander<'a> {
 
     fn bounce(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str, t_start: f64, gate_s: f64) -> Value {
         let sid = s(e, "session");
+        let head = s(e, "head");
+        let on_trunk = match crate::wt::recorded(self.c, &head) {
+            Answer::Yes => Answer::Yes,
+            _ => crate::wt::landed_commit(self.c, &head),
+        };
+        if on_trunk == Answer::Yes {
+            if let Some(trunk) = self.rev(&self.c.trunk_ref()).filter(|t| self.is_ancestor(t, &self.c.trunk_ref())) {
+                return self.landed(e, &trunk, Vec::new(), t_start, gate_s, 1, Some("already on trunk"));
+            }
+        }
         let fix = self.bounce_fix(&sid, reason, &s(e, "rewrote"));
         let bfile = self.bounce_file(&sid);
-        let r = self.terminal(
-            e,
-            "bounced",
-            json!({"reason": reason, "files": files, "detail": detail, "fix": fix, "bounce_file": bfile,
-                   "t_start": t_start, "gate_s": round3(gate_s)}),
-        );
         let mut hist: Vec<Value> = read_json(&bfile)
             .and_then(|rec| rec.get("history").and_then(|h| h.as_array().cloned()))
             .unwrap_or_default();
@@ -1022,7 +1041,23 @@ impl<'a> Lander<'a> {
         hist.push(latest.clone());
         let mut rec = latest;
         rec["history"] = Value::Array(hist);
-        let _ = write_json_atomic(&bfile, &rec);
+        let told = write_json_atomic(&bfile, &rec);
+        if !rules::may_bounce(on_trunk, told.is_ok()) {
+            let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+            cur["reason"] = json!(reason);
+            cur["files"] = json!(files);
+            cur["detail"] = json!(format!("{detail} (the notice for the session could not be written to {bfile}, so this is tried again: {})",
+                told.err().unwrap_or_default()));
+            cur["next_try_at"] = json!(now() + (self.c.retry_base_s * 4.0).min(self.c.retry_cap_s));
+            let _ = self.save(&cur);
+            return cur;
+        }
+        let (r, _) = self.terminal(
+            e,
+            "bounced",
+            json!({"reason": reason, "files": files, "detail": detail, "fix": fix, "bounce_file": bfile,
+                   "t_start": t_start, "gate_s": round3(gate_s)}),
+        );
         let waited = t_start - f(e, "t_submit");
         self.event("git.bounce", e, f(&r, "t_end") - f(e, "t_submit"), &s(e, "head"), Some(files.len()), Some(reason),
             json!({"queue_wait_s": round3(waited), "gate_s": round3(gate_s), "batch_size": 1, "entry_id": e["entry_id"]}));

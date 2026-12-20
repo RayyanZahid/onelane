@@ -428,6 +428,41 @@ pub fn may_retry(tries_so_far: u64, max_tries: u64) -> (r: bool)
     tries_so_far < max_tries && max_tries - tries_so_far > 1
 }
 
+/// May a submission be bounced because its commit is gone? A git command that failed says nothing.
+pub fn may_say_gone(exists: Answer) -> (r: bool)
+    ensures
+        r <==> exists is No,
+{
+    match exists {
+        Answer::No => true,
+        _ => false,
+    }
+}
+
+/// May an entry end as bounced? Never when trunk holds its commit, and only once the notice for its
+/// session is written, because a bounced entry is not looked at again.
+pub fn may_bounce(on_trunk: Answer, told: bool) -> (r: bool)
+    ensures
+        r <==> (told && !(on_trunk is Yes)),
+{
+    match on_trunk {
+        Answer::Yes => false,
+        _ => told,
+    }
+}
+
+/// May the wip ref of a landed entry go? Until the entry is saved as landed it will be tried again,
+/// and needs its commit.
+pub fn may_drop_wip(on_trunk: Answer, saved: bool) -> (r: bool)
+    ensures
+        r <==> (on_trunk is Yes && saved),
+{
+    match on_trunk {
+        Answer::Yes => saved,
+        _ => false,
+    }
+}
+
 /// Did the gate commands pass? `due`: how many the settings and the submissions ask for together.
 /// `passed`: how many ran and exited 0.
 pub fn gates_passed(due: usize, passed: usize) -> (r: bool)
