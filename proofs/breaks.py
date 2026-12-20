@@ -44,6 +44,7 @@ BREAKS = {
     "unreadable-settings-absent": ("Answer::Unknown => Settings::Broken,", "Answer::Unknown => Settings::Absent,"),
     "broken-settings-good": ("        } else {\n            Settings::Broken\n        },", "        } else {\n            Settings::Good\n        },"),
     "one-retry-too-many": ("max_tries - tries_so_far > 1", "max_tries - tries_so_far >= 1"),
+    "gate-skipped": ("    passed >= due\n}", "    passed >= 0\n}"),
     "landed-without-proof": ("match on_trunk {\n        Answer::Yes => true,\n        _ => false,", "match on_trunk {\n        Answer::Yes => true,\n        _ => true,"),
 }
 

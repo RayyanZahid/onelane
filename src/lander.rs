@@ -49,6 +49,12 @@ fn u(e: &Value, k: &str) -> u64 {
     e.get(k).and_then(|v| v.as_u64()).unwrap_or(0)
 }
 
+/// The gate commands an entry was submitted with.
+fn gates_of(e: &Value) -> Vec<String> {
+    let list = e.get("gate_cmds").and_then(|v| v.as_array());
+    list.into_iter().flatten().filter_map(|x| x.as_str().map(|t| t.to_string())).collect()
+}
+
 fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
@@ -189,6 +195,7 @@ impl<'a> Lander<'a> {
         let branch = rf.filter(|r| !r.starts_with("wip/") && self.rev(&format!("refs/heads/{r}")).is_some());
         let e = json!({
             "entry_id": format!("{sid}/{n}"), "session": sid, "n": n, "ref": wip, "head": head, "branch": branch,
+            "gate_cmds": self.c.given_gates,
             "seq": now_ns(), "t_submit": now(), "state": "queued", "tries": 0, "next_try_at": 0.0,
         });
         self.save(&e)?;
@@ -217,8 +224,8 @@ impl<'a> Lander<'a> {
             }
         };
         for e in self.entries(Some(&sid)) {
-            // idempotent: the same head is already queued
-            if s(&e, "state") == "queued" && s(&e, "head") == head {
+            // idempotent: the same head is already queued, with the same gates
+            if s(&e, "state") == "queued" && s(&e, "head") == head && gates_of(&e) == self.c.given_gates {
                 return self.finish_submit(e, wait, timeout, lock_wait, t0);
             }
         }
@@ -447,7 +454,8 @@ impl<'a> Lander<'a> {
 
     // --- gates -------------------------------------------------------------------------
     /// Conflict markers, then the credential check on added lines, then each gate command.
-    fn run_gates(&self, base: &str, cand: &str) -> Res<(bool, String)> {
+    /// `cmds`: the gate commands of the settings and of the submissions in the candidate.
+    fn run_gates(&self, base: &str, cand: &str, cmds: &[String]) -> Res<(bool, String)> {
         let listed = self.go(&["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "--diff-filter=d", base, cand])?;
         let changed: Vec<String> = listed.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
 
@@ -499,14 +507,15 @@ impl<'a> Lander<'a> {
             return Ok((false, why));
         }
 
-        if self.c.gate_cmds.is_empty() {
+        if cmds.is_empty() {
             return Ok((true, String::new()));
         }
         // The main checkout still holds the old trunk, so a test run there tests code that already
         // passed. Check the candidate out into its own worktree and run the gate commands there.
         let dir = if self.c.gate_on_candidate { self.gate_tree(cand)? } else { self.c.main.clone() };
-        let mut verdict = (true, String::new());
-        for cmd in &self.c.gate_cmds {
+        let mut why = String::new();
+        let mut passed = 0;
+        for cmd in cmds {
             let env = [
                 ("ONELANE_GIT_DIR", self.c.common.clone()),
                 ("ONELANE_MAIN", self.c.main.clone()),
@@ -517,14 +526,15 @@ impl<'a> Lander<'a> {
             ];
             let (code, out) = shell(cmd, &env, &dir, 600.0);
             if code != 0 {
-                verdict = (false, format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000)));
+                why = format!("gate command `{cmd}` exit {code}: {}", tail_chars(&out, 2000));
                 break;
             }
+            passed += 1;
         }
         if self.c.gate_on_candidate {
             self.drop_gate_tree(&dir);
         }
-        Ok(verdict)
+        Ok((rules::gates_passed(cmds.len(), passed), why))
     }
 
     /// Two sessions that each add migration 0004 under different names merge with no conflict,
@@ -875,7 +885,13 @@ impl<'a> Lander<'a> {
                 return Ok(results);
             }
             let tg = now();
-            let (ok, why) = self.run_gates(&old, &tip)?;
+            let mut cmds = self.c.gate_cmds.clone();
+            for cmd in members.iter().flat_map(|(e, _, _)| gates_of(e)) {
+                if !cmds.contains(&cmd) {
+                    cmds.push(cmd);
+                }
+            }
+            let (ok, why) = self.run_gates(&old, &tip, &cmds)?;
             let gate_s = now() - tg;
             if !ok {
                 if members.len() > 1 {

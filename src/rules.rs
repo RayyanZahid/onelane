@@ -428,6 +428,15 @@ pub fn may_retry(tries_so_far: u64, max_tries: u64) -> (r: bool)
     tries_so_far < max_tries && max_tries - tries_so_far > 1
 }
 
+/// Did the gate commands pass? `due`: how many the settings and the submissions ask for together.
+/// `passed`: how many ran and exited 0.
+pub fn gates_passed(due: usize, passed: usize) -> (r: bool)
+    ensures
+        r <==> passed >= due,
+{
+    passed >= due
+}
+
 /// An entry may be recorded as landed, and its wip ref deleted, only when trunk holds its commit.
 pub fn may_record_landed(on_trunk: Answer) -> (r: bool)
     ensures

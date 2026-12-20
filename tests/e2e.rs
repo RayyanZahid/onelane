@@ -2336,3 +2336,37 @@ fn ignored_files_of_a_nested_worktree_are_kept() {
     let kept = e.dir.join("_kept").join("wt").join(&sid).join(".claude/worktrees/agent-a1");
     assert_eq!(text(&kept, name), "the subagent's");
 }
+
+/// Queue the session's branch without landing it.
+fn queue(e: &Env, sid: &str, more: &[&str]) {
+    onelane(e, &["lander", "stop"]);
+    let branch = format!("s/{sid}");
+    let mut args = vec!["lander", "submit", "--session", sid, "--ref", &branch];
+    args.extend_from_slice(more);
+    let (_, v) = onelane(e, &args);
+    assert_eq!(v["state"], "queued", "{v}");
+    onelane(e, &["lander", "resume"]);
+}
+
+#[test]
+fn a_gate_given_with_a_submission_runs_in_any_lander() {
+    let e = setup("givengate");
+    let (s1, p1) = session(&e, "fc000003");
+    let (s2, p2) = session(&e, "fc000004");
+    commit(&p1, "b.txt", "b\n", "b");
+    commit(&p2, "c.txt", "c\n", "c");
+    queue(&e, &s1, &["--gate-cmd", "exit 3"]);
+    queue(&e, &s2, &[]);
+    // In one batch, where the gate of one must not be forgotten and must not stop the other.
+    onelane_ok(&e, &["lander", "run", "--once", "--batch", "2"]);
+    let (_, a) = onelane(&e, &["lander", "status", "--session", &s1]);
+    assert_eq!(a[0]["reason"], "gate_failed", "{a}");
+    assert!(a[0]["detail"].as_str().unwrap().contains("exit 3"), "{a}");
+    let (_, b) = onelane(&e, &["lander", "status", "--session", &s2]);
+    assert_eq!(b[0]["state"], "landed", "{b}");
+    assert!(!e.main.join("b.txt").exists() && e.main.join("c.txt").is_file());
+    // A gate that passes lets it land.
+    queue(&e, &s1, &["--gate-cmd", "exit 0"]);
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    assert!(e.main.join("b.txt").is_file());
+}

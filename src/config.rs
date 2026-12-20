@@ -27,6 +27,8 @@ pub struct Cfg {
     pub sequence_dirs: Vec<String>,
     pub link_node_modules: bool,
     pub gate_cmds: Vec<String>,
+    /// The ones among them that this call was given, by flag or environment. Each submission keeps its own.
+    pub given_gates: Vec<String>,
     pub gate_on_candidate: bool,
     pub secret_scan: bool,
     pub max_tries: u32,
@@ -217,9 +219,8 @@ impl Cfg {
         }
 
         let mut gate_cmds = strs(&file, "gate_cmds").unwrap_or_default();
-        if let Some(c) = envs("ONELANE_GATE_CMD") {
-            gate_cmds.push(c);
-        }
+        let given_gates: Vec<String> = envs("ONELANE_GATE_CMD").into_iter().collect();
+        gate_cmds.extend(given_gates.iter().cloned());
 
         // A relative path is inside the main checkout, so every session writes the same file.
         let events = envs("ONELANE_EVENTS").or_else(|| fstr(&file, "events")).filter(|p| p != "0").map(|p| norm(&pj(&main, &p)));
@@ -246,6 +247,7 @@ impl Cfg {
             sequence_dirs: strs(&file, "sequence_dirs").unwrap_or_default(),
             link_node_modules: fbool(&file, "link_node_modules").unwrap_or(true),
             gate_cmds,
+            given_gates,
             // Off only for gate commands written for 0.3, which check the candidate out themselves.
             gate_on_candidate: envs("ONELANE_GATE_ON_CANDIDATE")
                 .map(|v| v != "0")
