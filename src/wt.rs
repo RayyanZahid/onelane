@@ -199,6 +199,7 @@ fn ensure_ext(c: &Cfg) -> Res<()> {
 
 /// Turn on per-worktree config. Run once per repository.
 pub fn init(c: &Cfg) -> Res<Value> {
+    c.check_identity()?;
     if !ext_on(&c.main) {
         git_must(&c.main, &["config", "extensions.worktreeConfig", "true"])?;
     }
@@ -217,6 +218,7 @@ pub fn init(c: &Cfg) -> Res<Value> {
 
 pub fn create(c: &Cfg, session: &str, base: Option<&str>, full: bool, pid: Option<u32>, claude_sid: Option<&str>, links: bool) -> Res<Value> {
     ensure_ext(c)?;
+    c.check_identity()?;
     let sid = sid8(session)?;
     std::fs::create_dir_all(&c.root).map_err(|e| format!("cannot create the worktree root {}: {e}", c.root))?;
     let root = canon(&c.root);

@@ -387,8 +387,8 @@ impl<'a> Lander<'a> {
                 ("GIT_AUTHOR_NAME", parts[0].to_string()),
                 ("GIT_AUTHOR_EMAIL", parts[1].to_string()),
                 ("GIT_AUTHOR_DATE", parts[2].to_string()),
-                ("GIT_COMMITTER_NAME", "onelane-lander".to_string()),
-                ("GIT_COMMITTER_EMAIL", self.c.email("lander")),
+                ("GIT_COMMITTER_NAME", self.c.lander_name.clone()),
+                ("GIT_COMMITTER_EMAIL", self.c.lander_email()),
             ];
             let o = git(
                 &["commit-tree", &tree, "-p", &tip],

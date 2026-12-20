@@ -1153,3 +1153,39 @@ fn a_landed_session_is_removed_after_trunk_changes_the_same_lines() {
     let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
     assert_eq!(code, 0, "{v}");
 }
+
+// ------------------------------------------------------------------ settings, start, resume, spare, events
+
+fn settings(e: &Env, v: Value) {
+    std::fs::write(e.main.join(".onelane.json"), v.to_string()).unwrap();
+    // Untracked in main, so it never counts as an edit there.
+    std::fs::write(e.main.join(".git").join("info").join("exclude"), ".onelane.json\n").unwrap();
+}
+
+#[test]
+fn identities_come_from_the_settings() {
+    let e = setup("identity");
+    settings(&e, serde_json::json!({"session_email": "team+{sid}@example.org", "session_name": "Team ({sid})", "lander_name": "merge-bot"}));
+    let (s1, p1) = session(&e, "e1e10001");
+    let (s2, p2) = session(&e, "e1e10002");
+    commit(&p1, "b.txt", "one\n", "add b");
+    commit(&p2, "c.txt", "two\n", "add c");
+    submit(&e, &s1, &[]);
+    let (_, v) = submit(&e, &s2, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    let who = git(&e.main, &["log", "-1", "--format=%an|%ae|%cn|%ce"]);
+    assert_eq!(who, "Team (e1e10002)|team+e1e10002@example.org|merge-bot|team+lander@example.org");
+
+    // `find` looks a session's commits up by that address.
+    let (_, v) = onelane(&e, &["wt", "remove", "--session", &s1]);
+    assert_eq!(v["ok"], true, "{v}");
+    let (_, v) = onelane(&e, &["wt", "find", "b.txt"]);
+    assert_eq!(v[0]["sid"], s1.as_str(), "{v}");
+    let (_, v) = onelane(&e, &["wt", "find", "c.txt"]);
+    assert_eq!(v, serde_json::json!([]), "another session's file is not this one's");
+
+    settings(&e, serde_json::json!({"session_email": "team@example.org"}));
+    let (code, v) = onelane(&e, &["wt", "create", "--session", "e1e10003"]);
+    assert_eq!(code, 1);
+    assert!(v["reason"].as_str().unwrap().contains("{sid}"), "{v}");
+}

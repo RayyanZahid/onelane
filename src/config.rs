@@ -35,6 +35,11 @@ pub struct Cfg {
     pub user: String,
     pub domain: String,
     pub user_name: String,
+    /// Templates for a session's git identity. `{sid}` is the session's short id.
+    pub session_email: Option<String>,
+    pub session_name: Option<String>,
+    pub lander_email: Option<String>,
+    pub lander_name: String,
 }
 
 fn strs(file: &Option<Value>, k: &str) -> Option<Vec<String>> {
@@ -168,16 +173,38 @@ impl Cfg {
             user,
             domain,
             user_name,
+            session_email: fstr(&file, "session_email"),
+            session_name: fstr(&file, "session_name"),
+            lander_email: fstr(&file, "lander_email"),
+            lander_name: fstr(&file, "lander_name").unwrap_or_else(|| "onelane-lander".to_string()),
         })
     }
 
     /// Each session commits under its own address, so `git log --author` finds its work.
     pub fn email(&self, sid: &str) -> String {
-        format!("{}+{}@{}", self.user, sid, self.domain)
+        match &self.session_email {
+            Some(t) => t.replace("{sid}", sid),
+            None => format!("{}+{}@{}", self.user, sid, self.domain),
+        }
     }
 
     pub fn name(&self, sid: &str) -> String {
-        format!("{} (claude {})", self.user_name, sid)
+        match &self.session_name {
+            Some(t) => t.replace("{sid}", sid),
+            None => format!("{} (claude {})", self.user_name, sid),
+        }
+    }
+
+    pub fn lander_email(&self) -> String {
+        self.lander_email.clone().unwrap_or_else(|| self.email("lander"))
+    }
+
+    /// One address for every session would make each session's commits look like everyone's.
+    pub fn check_identity(&self) -> Res<()> {
+        match &self.session_email {
+            Some(t) if !t.contains("{sid}") => Err(format!("session_email in .onelane.json must contain {{sid}}: {t:?}")),
+            _ => Ok(()),
+        }
     }
 
     pub fn state_dir(&self) -> String {

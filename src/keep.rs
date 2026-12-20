@@ -236,8 +236,8 @@ pub fn first_ask(path: &str) -> Option<String> {
 
 /// Files touched by this session's commits, found by its per-worktree author address.
 pub fn committed_files(c: &Cfg, sid: &str) -> Vec<String> {
-    let author = format!("--author={}+{}@", c.user, sid);
-    let p = git_in(&c.main, &["-c", "core.quotepath=false", "log", &c.trunk, &author, "--name-only", "--format="]);
+    let author = format!("--author=<{}>", c.email(sid));
+    let p = git_in(&c.main, &["-c", "core.quotepath=false", "log", &c.trunk, "--fixed-strings", &author, "--name-only", "--format="]);
     if !p.ok() {
         return Vec::new();
     }
