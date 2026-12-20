@@ -39,32 +39,29 @@ REAL = [
     dict(name="live-1s2l1c1e1h", **size(1, 2, 1, 1, 1), prop=[R8], live=True),
     dict(name="live-1s1l1c2e0h", **size(1, 1, 1, 2, 0), prop=[R8], live=True),
 ]
-# Everything 0.7.0 does differently from the design, all at once, and the rules it still keeps.
-V070 = ["OvertakenBounce", "LateShortcut", "OrphanMerge", "EditInGap"]
-KEPT = dict(inv=["TypeOK", "R1_NoCommitLost", "R4_LandedIsTrue", "R7_LandsOnce"], prop=["R2_TrunkForward", "R5_WipKept"])
-# The same without the two that need a merge of over five minutes or a newer entry: then a bounce
-# is never false and one lander runs at a time.
-USUAL = dict(inv=KEPT["inv"] + ["R3_OneLander"], prop=KEPT["prop"] + ["R6_NoFalseBounce"])
+# Everything 0.7.1 does differently from the design, both at once, and the rules it still keeps.
+V071 = ["LateShortcut", "EditInGap"]
+KEPT = dict(inv=["TypeOK", "R1_NoCommitLost", "R3_OneLander", "R4_LandedIsTrue", "R7_LandsOnce"],
+            prop=["R2_TrunkForward", "R5_WipKept", "R6_NoFalseBounce"])
 REAL += [
-    dict(name="v070-1s2l1c2e1h", fault=V070, code=True, **size(1, 2, 1, 2, 1), **KEPT, quick=True),
-    dict(name="v070-1s1l2c2e0h", fault=V070, code=True, **size(1, 1, 2, 2, 0), **KEPT, quick=True),
-    dict(name="v070-1s2l2c2e1h", fault=V070, code=True, **size(1, 2, 2, 2, 1), **KEPT),
-    dict(name="v070-2s1l1c1e1h", fault=V070, code=True, **size(2, 1, 1, 1, 1), **KEPT),
-    dict(name="v070-usual-1s2l2c2e1h", fault=["LateShortcut", "EditInGap"], code=True, **size(1, 2, 2, 2, 1), **USUAL),
-    dict(name="v070-live-1s2l1c1e1h", fault=V070, code=True, **size(1, 2, 1, 1, 1), prop=[R8], live=True),
-    dict(name="v070-live-1s1l1c2e0h", fault=V070, code=True, **size(1, 1, 1, 2, 0), prop=[R8], live=True),
+    dict(name="v071-1s2l1c2e1h", fault=V071, code=True, **size(1, 2, 1, 2, 1), **KEPT, quick=True),
+    dict(name="v071-1s1l2c2e0h", fault=V071, code=True, **size(1, 1, 2, 2, 0), **KEPT, quick=True),
+    dict(name="v071-1s2l2c2e1h", fault=V071, code=True, **size(1, 2, 2, 2, 1), **KEPT),
+    dict(name="v071-2s1l1c1e1h", fault=V071, code=True, **size(2, 1, 1, 1, 1), **KEPT),
+    dict(name="v071-live-1s2l1c1e1h", fault=V071, code=True, **size(1, 2, 1, 1, 1), prop=[R8], live=True),
+    dict(name="v071-live-1s1l1c2e0h", fault=V071, code=True, **size(1, 1, 1, 2, 0), prop=[R8], live=True),
 ]
 S1, S2 = size(1, 1, 1, 1, 1), size(1, 1, 2, 2, 1)
 R6 = "R6_NoFalseBounce"
 # Each run checks one rule, so the rejection can only come from that rule.
-# code=True marks what 0.7.0 does, and past-* what an earlier version did. `needs` are steps the
+# code=True marks what 0.7.1 does, and past-* what an earlier version did. `needs` are steps the
 # trace must show.
 FAULTS = [
-    dict(name="code-overtaken-entry", fault=["OvertakenBounce"], code=True, **size(1, 1, 2, 2, 0),
+    dict(name="past-overtaken-carried", fault=["OvertakenBounce"], **size(1, 1, 2, 2, 0),
          prop=[R6], constraint="NoCrash", needs=["DecideOvertaken"]),
     dict(name="code-unlocked-landed-record", fault=["LateShortcut"], code=True, **size(1, 1, 1, 2, 0), inv=["R5b_QueuedHasRef"]),
-    dict(name="code-merge-outlives-lander", fault=["OrphanMerge"], code=True, **size(1, 2, 1, 1, 1), inv=["R3_OneLander"], needs=["Crash"]),
-    dict(name="code-merge-outlives-lander-b", fault=["OrphanMerge"], code=True, **size(1, 2, 1, 1, 1), prop=[R6]),
+    dict(name="past-merge-outlives-lander", fault=["OrphanMerge"], **size(1, 2, 1, 1, 1), inv=["R3_OneLander"], needs=["Crash"]),
+    dict(name="past-merge-outlives-lander-b", fault=["OrphanMerge"], **size(1, 2, 1, 1, 1), prop=[R6]),
     dict(name="code-edit-after-check", fault=["EditInGap"], code=True, **size(1, 1, 2, 1, 0), prop=["R1b_NoEditLost"]),
     dict(name="past-overtaken-entry", fault=["LateProof", "ProofByHead"], **size(1, 1, 2, 2, 0),
          prop=[R6], constraint="NoCrash"),

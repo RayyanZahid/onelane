@@ -171,11 +171,15 @@ pub fn needs_rescue(head_known: bool, head: Answer) -> (r: bool)
     }
 }
 
-/// A branch is deleted only when its commits are proven landed, or a person forced it.
-pub fn may_delete_branch(branch: Answer, forced: bool) -> (r: bool)
+/// A branch is deleted only when its commits are proven landed, or a person forced it. Never while a
+/// worktree is on it (`used`), because that worktree would be left with no commit.
+pub fn may_delete_branch(branch: Answer, used: bool, forced: bool) -> (r: bool)
     ensures
-        r <==> (forced || branch is Yes),
+        r <==> !used && (forced || branch is Yes),
 {
+    if used {
+        return false;
+    }
     match branch {
         Answer::Yes => true,
         _ => forced,
@@ -521,15 +525,71 @@ pub fn may_say_gone(exists: Answer) -> (r: bool)
     }
 }
 
-/// May an entry end as bounced? Never when trunk holds its commit, and only once the notice for its
-/// session is written, because a bounced entry is not looked at again.
+/// Did a newer submission of the session bring this commit to trunk? A land brings every commit in the
+/// history of the one submitted. `holds`: the newer commit has this one in its history. `landed`: the
+/// newer commit has landed.
+pub fn carried(holds: Answer, landed: Answer) -> (r: Answer)
+    ensures
+        r is Yes <==> holds is Yes && landed is Yes,
+        r is No <==> holds is No || landed is No,
+{
+    match holds {
+        Answer::Yes => landed,
+        Answer::No => Answer::No,
+        Answer::Unknown => match landed {
+            Answer::No => Answer::No,
+            _ => Answer::Unknown,
+        },
+    }
+}
+
+/// Has a commit landed, by itself (`alone`) or in a newer submission (`carried`)?
+pub fn landed_in(alone: Answer, carried: Answer) -> (r: Answer)
+    ensures
+        r is Yes <==> alone is Yes || carried is Yes,
+        r is No <==> alone is No && carried is No,
+{
+    match alone {
+        Answer::Yes => Answer::Yes,
+        Answer::No => carried,
+        Answer::Unknown => match carried {
+            Answer::Yes => Answer::Yes,
+            _ => Answer::Unknown,
+        },
+    }
+}
+
+/// May an entry end as bounced? Only when trunk is known not to hold its commit, and once the notice for
+/// its session is written, because a bounced entry is not looked at again.
 pub fn may_bounce(on_trunk: Answer, told: bool) -> (r: bool)
     ensures
-        r <==> (told && !(on_trunk is Yes)),
+        r <==> (told && on_trunk is No),
 {
     match on_trunk {
-        Answer::Yes => false,
-        _ => told,
+        Answer::No => told,
+        _ => false,
+    }
+}
+
+/// Does a land settle the session's bounce notice? `same`: the entry that landed is the one that
+/// bounced. `newer`: it was submitted later. `holds`: it has the bounced commit in its history.
+/// `replaced`: no branch has the bounced commit any more, so the session amended or rebased it.
+pub fn settles_notice(same: bool, newer: bool, holds: Answer, replaced: Answer) -> (r: bool)
+    ensures
+        r <==> same || (newer && (holds is Yes || replaced is Yes)),
+{
+    if same {
+        return true;
+    }
+    if !newer {
+        return false;
+    }
+    match holds {
+        Answer::Yes => true,
+        _ => match replaced {
+            Answer::Yes => true,
+            Answer::No | Answer::Unknown => false,
+        },
     }
 }
 
@@ -555,13 +615,21 @@ pub fn gates_passed(due: usize, passed: usize) -> (r: bool)
 }
 
 /// May a lander move trunk, when the one before it left a mark that its `git merge` had started?
-/// `running`: that merge may still be writing the main checkout. `old`: the mark is so old that the
-/// process must be another one with the same number.
-pub fn may_merge(marked: bool, running: bool, old: bool) -> (r: bool)
+/// `running`: that very process still runs, so it may be writing the main checkout, however long it
+/// takes. Unknown when its number is in use and nothing says by whom. Only then does the age of the
+/// mark count (`old`), so a number that another program got cannot stop the queue for good.
+pub fn may_merge(marked: bool, running: Answer, old: bool) -> (r: bool)
     ensures
-        r <==> (marked && running ==> old),
+        r <==> !marked || running is No || (running is Unknown && old),
 {
-    !marked || !running || old
+    if !marked {
+        return true;
+    }
+    match running {
+        Answer::No => true,
+        Answer::Yes => false,
+        Answer::Unknown => old,
+    }
 }
 
 /// An entry may be recorded as landed, and its wip ref deleted, only when trunk holds its commit.
@@ -585,6 +653,20 @@ pub fn may_take_ref(taken: Answer) -> (r: bool)
         Answer::No => true,
         _ => false,
     }
+}
+
+/// The number of the session's next `wip/` ref. `listed`: git listed the refs it has. `highest`: the
+/// highest number in that list. `used`: the last number the hook gave out. None: submit nothing now.
+pub fn next_wip(listed: bool, highest: u64, used: u64) -> (r: Option<u64>)
+    ensures
+        r matches Some(n) ==> listed && n > highest && n > used,
+        r is None ==> !listed || highest == u64::MAX || used == u64::MAX,
+{
+    if !listed {
+        return None;
+    }
+    let top = if highest > used { highest } else { used };
+    if top == u64::MAX { None } else { Some(top + 1) }
 }
 
 } // verus!

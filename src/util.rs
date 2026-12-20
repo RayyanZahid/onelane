@@ -174,7 +174,45 @@ pub struct G<'a> {
 /// Run git with every inherited GIT_* variable removed. onelane runs from hooks, where
 /// GIT_DIR or GIT_INDEX_FILE may point at a session worktree and would make
 /// `git -C <main>` act on the wrong repository.
+///
+/// On Windows git cannot open `.git/config` for a moment while another git puts a new file in its
+/// place, as `git branch -D` and `git push -u` do. A command that only reads is then tried again, for
+/// a third of a second at most.
 pub fn git(args: &[&str], g: &G) -> Out {
+    let mut o = git_once(args, g);
+    for pause in [0.02, 0.04, 0.08, 0.16] {
+        if !(cfg!(windows) && config_was_held(&o.err()) && only_reads(args)) {
+            break;
+        }
+        sleep(pause);
+        o = git_once(args, g);
+    }
+    o
+}
+
+/// Did git say that it was refused its config file? It can go on without the settings and exit 0.
+fn config_was_held(err: &str) -> bool {
+    err.lines().any(|l| l.contains("/config': Permission denied"))
+}
+
+/// Is this a git command that changes nothing, so that running it twice is the same as once?
+fn only_reads(args: &[&str]) -> bool {
+    let mut rest = args;
+    loop {
+        match rest {
+            ["-c", _, more @ ..] | ["--no-optional-locks", more @ ..] => rest = more,
+            _ => break,
+        }
+    }
+    match rest {
+        ["cat-file" | "diff" | "for-each-ref" | "ls-files" | "ls-tree" | "merge-base" | "rev-list" | "rev-parse" | "show" | "show-ref" | "status", ..] => true,
+        ["worktree", "list", ..] | ["symbolic-ref", "-q", _] | ["symbolic-ref", "--short", "-q", _] => true,
+        ["config", more @ ..] => more.len() == 1 || more.iter().any(|x| *x == "--get" || *x == "--list"),
+        _ => false,
+    }
+}
+
+fn git_once(args: &[&str], g: &G) -> Out {
     let mut c = Command::new("git");
     for (k, _) in std::env::vars_os() {
         let ks = k.to_string_lossy().into_owned();
@@ -355,6 +393,70 @@ pub fn pid_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM: it exists
+}
+
+/// What `process_born` says of a process that has ended and is only waiting to be collected.
+const ENDED: &str = "ended";
+
+/// When a process started, in words that no later process with the same number shares. None when the
+/// system does not say.
+#[cfg(target_os = "linux")]
+pub fn process_born(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The program's name comes first, in brackets, and can hold anything.
+    let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    if matches!(*rest.first()?, "Z" | "X") {
+        return Some(ENDED.to_string());
+    }
+    // Counted from the start of the machine, so the id of that start belongs to it.
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("{} {}", boot.trim(), rest.get(19)?))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_born(pid: u32) -> Option<String> {
+    let o = Command::new("ps")
+        .args(["-o", "stat=", "-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let (state, born) = text.trim().split_once(char::is_whitespace)?;
+    Some(if state.starts_with('Z') { ENDED.to_string() } else { born.split_whitespace().collect::<Vec<_>>().join(" ") })
+}
+
+#[cfg(windows)]
+pub fn process_born(pid: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetProcessTimes(h: *mut std::ffi::c_void, born: *mut [u32; 2], ended: *mut [u32; 2], kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if h.is_null() {
+            return None;
+        }
+        let (mut born, mut ended, mut kernel, mut user) = ([0u32; 2], [0u32; 2], [0u32; 2], [0u32; 2]);
+        let got = GetProcessTimes(h, &mut born, &mut ended, &mut kernel, &mut user);
+        CloseHandle(h);
+        if got == 0 { None } else { Some(format!("{} {}", born[1], born[0])) }
+    }
+}
+
+/// Does the process that had this number and was born at `born` still run? `born` is empty when that
+/// was not written down.
+pub fn same_process(pid: u32, born: &str) -> Answer {
+    if pid == 0 {
+        return Answer::Unknown;
+    }
+    if !pid_alive(pid) {
+        return Answer::No;
+    }
+    match process_born(pid) {
+        Some(b) if b == ENDED => Answer::No,
+        Some(b) if !born.is_empty() => if b == born { Answer::Yes } else { Answer::No },
+        _ => Answer::Unknown,
+    }
 }
 
 /// This process and every process above it. Whoever asks for a removal may stand in the folder.
@@ -807,6 +909,36 @@ impl Drop for Lock {
 
 #[cfg(test)]
 mod tests {
+    use super::{config_was_held, only_reads, process_born, same_process, Answer};
+
+    #[test]
+    fn only_a_read_that_was_refused_the_config_is_run_again() {
+        assert!(config_was_held("warning: unable to access '.git/config': Permission denied\nfatal: unknown error occurred while reading the configuration files"));
+        assert!(!config_was_held("error: unable to unlink 'out/config.txt': Permission denied"));
+        assert!(!config_was_held("fatal: not a git repository"));
+        for a in [
+            &["worktree", "list", "--porcelain"][..], &["--no-optional-locks", "status", "--porcelain"], &["-c", "core.quotepath=false", "diff", "a", "b"],
+            &["symbolic-ref", "-q", "HEAD"], &["config", "user.email"], &["config", "--local", "--name-only", "--list"],
+        ] {
+            assert!(only_reads(a), "{a:?}");
+        }
+        for a in [
+            &["worktree", "remove", "x"][..], &["update-ref", "-d", "x", "y"], &["symbolic-ref", "HEAD", "refs/heads/x"], &["config", "a.b", "c"],
+            &["config", "--worktree", "user.name", "x"], &["config", "--local", "--remove-section", "a.b"], &["merge", "--ff-only", "x"], &["-c", "a=b", "commit"], &[],
+        ] {
+            assert!(!only_reads(a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_process_is_told_from_a_later_one_with_its_number() {
+        let me = std::process::id();
+        let born = process_born(me).expect("the system says when this process started");
+        assert_eq!(same_process(me, &born), Answer::Yes);
+        assert_eq!(same_process(me, "another time"), Answer::No);
+        assert_eq!(same_process(me, ""), Answer::Unknown);
+        assert_eq!(same_process(0, &born), Answer::Unknown);
+    }
     #[test]
     fn sha1_matches_the_standard() {
         assert_eq!(super::sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");

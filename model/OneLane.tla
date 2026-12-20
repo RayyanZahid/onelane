@@ -10,7 +10,7 @@
 (* Proven says) are kept apart on purpose.                                 *)
 (*                                                                         *)
 (* Faults is the empty set for the design that holds. Each name in         *)
-(* AllFaults breaks it in one way. Those in CodeToday are what 0.7.0 does, *)
+(* AllFaults breaks it in one way. Those in CodeToday are what 0.7.1 does, *)
 (* so their runs show which rule the code breaks and how.                  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -18,13 +18,13 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 CONSTANTS Sessions, Procs, MaxCommits, MaxEntries, MaxPerson, MaxTries, Faults
 
 CodeToday ==
-  {"OvertakenBounce", \* an older entry can bounce although a newer one carried its commits to trunk
-   "LateShortcut",    \* the submitter marks an already queued entry landed, without the lock
-   "OrphanMerge",     \* the lock is free while a dead lander's git merge still runs
+  {"LateShortcut",    \* the submitter marks an already queued entry landed, without the lock
    "EditInGap"}       \* an uncommitted edit can fall between the removal check and the delete
-\* Earlier versions did these. 0.7.0 does not.
+\* Earlier versions did these. 0.7.1 does not.
 CodeBefore ==
-  {"NaiveReplay",     \* 0.4.0: replay from the merge base, with no landing record at all
+  {"OvertakenBounce", \* an older entry can bounce although a newer one carried its commits to trunk
+   "OrphanMerge",     \* a lander moves trunk while a dead lander's git merge still runs
+   "NaiveReplay",     \* 0.4.0: replay from the merge base, with no landing record at all
    "LateProof",       \* replay from the merge base, and ask for proof only on a conflict
    "ProofByHead",     \* a record proves its own commit, not the ones before it
    "EqualityCheck",   \* a merge succeeded only if trunk still equals the candidate
@@ -109,7 +109,7 @@ Proven(s, k) ==
   \/ \E n \in Entries : (IF F("ProofByHead") THEN ent[s][n].k = k ELSE ent[s][n].k >= k)
                         /\ (ent[s][n].st = "landed" \/ JournalLanded(s, n))
 
-\* What the lander asks in 0.7.0 before it bounces: did this very commit land? It does not ask
+\* What the lander asked in 0.7.0 before it bounced: did this very commit land? It did not ask
 \* whether a newer entry carried the commit.
 ProvenAlone(s, k) ==
   \/ \E i \in DOMAIN trunk : trunk[i].s = s /\ trunk[i].k >= k /\ trunk[i].ff
