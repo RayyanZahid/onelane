@@ -936,6 +936,9 @@ fn a_land_that_was_never_written_down_is_not_bounced() {
     commit(&path, "a.txt", "one\nSESSION\nthree\n", "session edit");
     commit(&e.main, "other.txt", "x\n", "trunk moves");
     git(&e.main, &["cherry-pick", &format!("s/{sid}")]);
+    let rec = e.main.join(".git/onelane/landed");
+    std::fs::create_dir_all(&rec).unwrap();
+    std::fs::write(rec.join(git(&path, &["rev-parse", "HEAD"])), git(&e.main, &["rev-parse", "HEAD"]) + "\n").unwrap();
     commit(&e.main, "a.txt", "one\nLATER\nthree\n", "a later edit of the same line");
     let (_, v) = submit(&e, &sid, &[]);
     assert_eq!(v["state"], "landed", "{v}");
@@ -989,6 +992,7 @@ fn random_sessions_never_lose_work() {
         };
         let mut tokens: Vec<String> = Vec::new();
         let mut log: Vec<String> = Vec::new();
+        let mut indented: Vec<String> = Vec::new(); // blobs of the whitespace-only edits
         for step in 0..28 {
             let sid = format!("ab{:06}", pick(2));
             let path = e.root.join(&sid);
@@ -1002,7 +1006,7 @@ fn random_sessions_never_lose_work() {
                 c.arg("-C").arg(dir).args(args).stdout(Stdio::null()).stderr(Stdio::null());
                 c.status().map(|s| s.success()).unwrap_or(false)
             };
-            let act = pick(13);
+            let act = pick(16);
             log.push(format!("{step}: {sid} action {act}"));
             match act {
                 0 | 1 | 2 => {
@@ -1048,12 +1052,29 @@ fn random_sessions_never_lose_work() {
                     run(&e, &path, &["wt", "sync", "--path", &path.to_string_lossy()], &[], None);
                     try_git(&path, &["rebase", "--abort"]);
                 }
+                13 | 14 | 15 => {
+                    // Only the indentation changes, which git's patch comparison does not see.
+                    let f = format!("indent_{sid}.txt");
+                    let body = format!("{}text\n", " ".repeat(step + 1));
+                    commit(&path, &f, &body, "indent");
+                    indented.push(git(&path, &["rev-parse", &format!("HEAD:{f}")]));
+                }
                 11 => {
                     let (code, _) = onelane(&e, &["wt", "remove", "--session", &sid]);
                     if code == 0 { removed += 1 } else { refused += 1 }
                 }
                 _ => {
                     run(&e, &e.main, &["wt", "sweep", "--submit-unlanded", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+                }
+            }
+            if !indented.is_empty() {
+                let mut a: Vec<String> = ["rev-list", "--objects", "--all"].iter().map(|x| x.to_string()).collect();
+                for l in git(&e.main, &["worktree", "list", "--porcelain"]).lines() {
+                    a.extend(l.strip_prefix("HEAD ").map(|h| h.to_string()));
+                }
+                let held = git(&e.main, &a.iter().map(|x| x.as_str()).collect::<Vec<_>>());
+                for b in &indented {
+                    assert!(held.contains(b.as_str()), "seed {seed}: indentation {b} is gone\n{}", log.join("\n"));
                 }
             }
             for t in &tokens {
@@ -1088,4 +1109,47 @@ fn a_worktree_nested_in_the_session_is_checked_before_the_session_goes() {
     assert_eq!(code, 0, "{v}");
     assert!(!path.exists());
     assert_eq!(git(&e.main, &["branch", "--list", "worktree-agent-a1"]), "");
+}
+
+/// A session lands an indentation by replay, then indents the same line further.
+fn indent_twice(e: &Env, sid: &str, path: &Path) {
+    commit(path, "x.py", "def f():\n    a()\n    b()\n", "indent b");
+    commit(&e.main, "other.txt", "x\n", "trunk moves, so the land is a replay");
+    let (_, v) = submit(e, sid, &[]);
+    assert_eq!(v["state"], "landed", "{v}");
+    commit(path, "x.py", "def f():\n    a()\n        b()\n", "indent b further");
+    assert!(!git(path, &["cherry", "main", "HEAD"]).contains('+'), "git cherry calls it landed, which is the trap");
+}
+
+#[test]
+fn a_commit_that_only_changes_whitespace_is_kept_and_lands() {
+    for sync in [false, true] {
+        let e = setup("white");
+        commit(&e.main, "x.py", "def f():\n    a()\nb()\n", "x.py");
+        let (sid, path) = session(&e, "d0d00008");
+        indent_twice(&e, &sid, &path);
+        let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+        assert_eq!(code, 1, "{v}");
+        if sync {
+            commit(&e.main, "other2.txt", "x\n", "trunk moves again");
+            let (code, v) = onelane(&e, &["wt", "sync", "--path", &path.to_string_lossy()]);
+            assert_eq!(code, 0, "{v}");
+        }
+        let (_, v) = submit(&e, &sid, &[]);
+        assert_eq!(v["state"], "landed", "{v}");
+        assert_eq!(std::fs::read_to_string(e.main.join("x.py")).unwrap(), "def f():\n    a()\n        b()\n");
+        assert_eq!(onelane(&e, &["wt", "remove", "--session", &sid]).0, 0);
+    }
+}
+
+#[test]
+fn a_landed_session_is_removed_after_trunk_changes_the_same_lines() {
+    let e = setup("later");
+    let (sid, path) = session(&e, "d0d00009");
+    commit(&path, "a.txt", "one\nSESSION\nthree\n", "session edit");
+    commit(&e.main, "other.txt", "x\n", "trunk moves");
+    assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+    commit(&e.main, "a.txt", "one\nLATER\nthree\n", "a later edit of the same line");
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 0, "{v}");
 }

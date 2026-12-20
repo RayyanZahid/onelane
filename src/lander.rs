@@ -671,6 +671,9 @@ impl<'a> Lander<'a> {
             }
             if tip == old {
                 for (e, _, _) in &members {
+                    let rec = crate::wt::landed_record(self.c, &s(e, "head"));
+                    std::fs::create_dir_all(parent(&rec)).map_err(es)?;
+                    write_text_synced(&rec, &format!("{old}\n"))?;
                     results.push(self.landed(e, &old, Vec::new(), t_start, 0.0, group.len(), Some("nothing new")));
                 }
                 return Ok(results);
@@ -688,6 +691,15 @@ impl<'a> Lander<'a> {
                 let ch = self.changed(&old, &tip)?;
                 results.push(self.bounce(&members[0].0, "gate_failed", ch, &why, t_start, gate_s));
                 return Ok(results);
+            }
+            // Written before trunk moves, so a crash right after the move still leaves the proof.
+            for (e, sha, _) in &members {
+                let rec = crate::wt::landed_record(self.c, &s(e, "head"));
+                let seen = std::fs::read_to_string(&rec).unwrap_or_default();
+                if !seen.lines().any(|l| l == sha) {
+                    std::fs::create_dir_all(parent(&rec)).map_err(es)?;
+                    write_text_synced(&rec, &format!("{seen}{sha}\n"))?;
+                }
             }
             let (kind, files, detail) = self.advance_main(&old, &tip);
             if kind == "ok" {

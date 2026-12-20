@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.5.0`.
+Check the install with `onelane version`. It prints `onelane 0.5.1`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -339,7 +339,9 @@ Removing a worktree is the risky step, so onelane is careful there.
 
 It refuses to remove a worktree with uncommitted changes or with commits that are missing from trunk. It checks the commit the worktree is on as well as its branch, so work on a detached HEAD counts. When git can't answer, the worktree stays. The flag `--force` overrides that, and even then the branch stays unless you add `--force-branch`. A forced removal first saves a commit that isn't on trunk under `refs/rescue/`.
 
-Versions before 0.5 could delete committed work in three cases: a merge commit that held its own edits, a commit on a detached HEAD, and a worktree whose branch had been deleted. Please upgrade.
+Versions before 0.5 could delete committed work in three cases: a merge commit that held its own edits, a commit on a detached HEAD, and a worktree whose branch had been deleted. Versions before 0.5.1 could also delete a commit that only changed whitespace, such as indentation. Please upgrade.
+
+A commit counts as landed only when trunk holds it, or when the lander recorded the trunk commit that carries it. If you put a session's work on trunk another way, such as a squash merge, submit the session once and the lander records it.
 
 It unlinks every junction and symlink before it deletes anything. On Windows, `git worktree remove` follows a junction and empties the folder it points at. That would wipe your shared `.venv` or `node_modules`.
 

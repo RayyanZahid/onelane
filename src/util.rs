@@ -227,6 +227,21 @@ pub fn write_json_atomic(path: &str, v: &Value) -> Res<()> {
     std::fs::rename(&tmp, path).map_err(es)
 }
 
+/// Replace a file's text and wait until it is on disk, so a crash cannot leave it half written.
+pub fn write_text_synced(path: &str, text: &str) -> Res<()> {
+    let tmp = format!("{}.{}.{}.tmp", path, std::process::id(), now_ns());
+    let mut f = std::fs::File::create(&tmp).map_err(es)?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(es)?;
+    drop(f);
+    for i in 0..20 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        sleep(0.02 * (i + 1) as f64); // Windows: a reader holds the target open
+    }
+    std::fs::rename(&tmp, path).map_err(es)
+}
+
 pub fn append_line(path: &str, line: &str) {
     let dir = parent(path);
     if !dir.is_empty() {
