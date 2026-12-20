@@ -161,7 +161,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.6.2`.
+Check the install with `onelane version`. It prints `onelane 0.7.0`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -494,7 +494,7 @@ All of it sits under `.git/onelane/` in the main checkout, so git never sees it 
 | `STOP`, `lander.lock`, `daemon.json` | pause flag, queue lock and the running drain loop |
 | `merge.json` | there while the lander moves trunk, so the next lander waits for that merge if this one dies |
 
-## Limits in version 0.6
+## Limits in version 0.7
 
 A branch with a merge commit bounces unless trunk can fast-forward to it. Flatten it first, with the steps the bounce shows.
 
