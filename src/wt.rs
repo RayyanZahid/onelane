@@ -14,7 +14,7 @@ use crate::config::Cfg;
 use crate::events::{emit, Event};
 use crate::keep;
 use crate::lander::Lander;
-use crate::rules::{self, Answer, Facts, Keep, Sweep};
+use crate::rules::{self, Answer, Diff, Facts, Keep, Sweep};
 use crate::util::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -234,6 +234,72 @@ pub fn clear_stale_lock(c: &Cfg, path: &str) {
             let _ = std::fs::remove_file(&lock);
         }
     }
+}
+
+/// A temporary index file, gone again when this is dropped.
+struct TempIndex(String);
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}.lock", self.0));
+    }
+}
+
+/// Is this worktree what an interrupted deletion left: an empty index, and no file that differs from
+/// commit `head` except by being missing or cut to zero bytes? Its real index is only read.
+fn half_deleted(c: &Cfg, path: &str, head: &str) -> bool {
+    let listed = git_in(path, &["ls-files", "--stage", "-z"]);
+    let index_empty = match (listed.ok(), listed.stdout.is_empty()) {
+        (true, true) => Answer::Yes,
+        (true, false) => Answer::No,
+        _ => Answer::Unknown,
+    };
+    if index_empty != Answer::Yes {
+        return rules::half_deleted(index_empty, false, &Vec::new());
+    }
+    let diffs = differences(c, path, head);
+    rules::half_deleted(index_empty, diffs.is_some(), &diffs.unwrap_or_default())
+}
+
+/// Every difference between commit `head` and the files on disk, found through an index of its own.
+/// None when git could not compare them all.
+fn differences(c: &Cfg, path: &str, head: &str) -> Option<Vec<Diff>> {
+    let tmp = TempIndex(pj(&c.state_dir(), &format!("compare.{}.{}", std::process::id(), now_ns())));
+    let run = |args: &[&str]| {
+        // Sparse settings would hide files, and the others would share or cache index data.
+        let mut all = vec!["--no-optional-locks"];
+        for off in ["core.sparseCheckout=false", "core.splitIndex=false", "core.untrackedCache=false", "core.fsmonitor=false"] {
+            all.extend(["-c", off]);
+        }
+        all.extend_from_slice(args);
+        git(&all, &G { cwd: Some(path), env: vec![("GIT_INDEX_FILE", tmp.0.clone())], ..Default::default() })
+    };
+    // Git only warns about a folder it can't read, and then its answer is not the whole one.
+    let sure = |o: Out| Some(o).filter(|o| o.ok() && o.stderr.is_empty());
+    sure(run(&["read-tree", head]))?;
+    let staged = sure(run(&["ls-files", "--stage", "-z"]))?;
+    let no_text = git(&["hash-object", "--stdin"], &G { cwd: Some(path), input: Some(b""), ..Default::default() });
+    let no_text = Some(no_text).filter(|o| o.ok())?.text();
+    // Each line is "<mode> <id> <stage>\t<path>".
+    let staged = staged.raw();
+    let empty: std::collections::HashSet<&str> = staged
+        .split('\0')
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(info, _)| info.split(' ').nth(1) == Some(no_text.as_str()))
+        .map(|(_, p)| p)
+        .collect();
+    let status = sure(run(&["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"]))?.raw();
+    let diffs = status.split('\0').filter(|l| !l.is_empty()).map(|l| {
+        let (what, rel) = (l.get(..3).unwrap_or(""), l.get(3..).unwrap_or(""));
+        let found = std::fs::symlink_metadata(pj(path, rel));
+        match (what, found) {
+            (" D ", Err(e)) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Diff::Missing,
+            (" M ", Ok(m)) => Diff::Changed { size: Some(m.len()).filter(|_| m.is_file()), empty_in_head: empty.contains(rel) },
+            _ => Diff::Other,
+        }
+    });
+    Some(diffs.collect())
 }
 
 /// Registered worktrees, keyed by `ckey(path)`, from `git worktree list --porcelain`.
@@ -591,7 +657,7 @@ pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str, locked: bool
     // Last, because an edit made after this is not seen.
     let mut clean = Answer::Unknown;
     if exists {
-        let p = git_in(path, &["status", "--porcelain", "--ignore-submodules"]);
+        let p = git_in(path, &["--no-optional-locks", "status", "--porcelain", "--ignore-submodules"]);
         if p.ok() {
             clean = if p.text().is_empty() { Answer::Yes } else { Answer::No };
         }
@@ -604,6 +670,20 @@ pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str, locked: bool
         head: head_landed,
         branch,
     }
+}
+
+/// `facts`, as the sweep sees them. Only the sweep may call a half-deleted worktree clean, because it
+/// has made sure that the session is closed.
+fn facts_for(c: &Cfg, path: &str, head: Option<&str>, branch: &str, locked: bool, by_sweep: bool) -> Facts {
+    let f = facts(c, path, head, branch, locked);
+    if by_sweep { settle(c, path, head, f) } else { f }
+}
+
+fn settle(c: &Cfg, path: &str, head: Option<&str>, f: Facts) -> Facts {
+    // The comparison reads every file, so it runs only when nothing else keeps the worktree.
+    let only_dirty = rules::keep_reason(f) == Some(Keep::Dirty) && rules::keep_reason(rules::sweep_facts(f, true)).is_none();
+    let half = only_dirty && head.map_or(false, |h| half_deleted(c, path, h));
+    rules::sweep_facts(f, half)
 }
 
 fn keep_text(c: &Cfg, k: Keep, branch: &str, head: Option<&str>) -> String {
@@ -635,18 +715,22 @@ fn nested(reg: &HashMap<String, Reg>, path: &str) -> Vec<(String, Option<String>
 
 /// Stop commits in the worktree, then look at it one last time. The caller holds the admin lock, and
 /// deletes at once when there is no reason to keep it. Commits stay blocked while the result lives.
-fn last_look(c: &Cfg, path: &str, branch: &str, in_use: Answer, force: bool) -> Res<(Option<HeadLock>, Option<String>, String, Option<Keep>)> {
+fn last_look(c: &Cfg, path: &str, branch: &str, in_use: Answer, force: bool, by_sweep: bool) -> Res<(Option<HeadLock>, Option<String>, String, Option<Keep>)> {
     let lock = admin_dir(path).and_then(|d| HeadLock::take(&d));
     let info = registered(&c.main)?.remove(&ckey(path));
     let locked = info.as_ref().map_or(false, |i| i.locked);
     let head = info.as_ref().and_then(|i| i.head.clone());
     let branch = info.and_then(|i| i.branch).unwrap_or(branch.to_string());
-    let f = facts(c, path, head.as_deref(), &branch, locked);
+    let f = facts_for(c, path, head.as_deref(), &branch, locked, by_sweep);
     let held = lock.is_some() || !f.exists; // nobody commits in a folder that is gone
     Ok((lock, head, branch, rules::last_word(f, in_use, held, force)))
 }
 
 pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, force_branch: bool) -> Res<Value> {
+    remove_as(c, session, path, force, force_branch, false)
+}
+
+fn remove_as(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, force_branch: bool, by_sweep: bool) -> Res<Value> {
     let t0 = now();
     let sid = match (session, path) {
         (Some(x), _) => sid8(x)?,
@@ -673,7 +757,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     let head = info.and_then(|i| i.head.clone());
     let locked = info.map_or(false, |i| i.locked);
     let used = || if force { Answer::No } else { in_use(&path) };
-    if let Some(k) = rules::removal(facts(c, &path, head.as_deref(), &branch, locked), used(), force) {
+    if let Some(k) = rules::removal(facts_for(c, &path, head.as_deref(), &branch, locked, by_sweep), used(), force) {
         return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
     }
 
@@ -691,7 +775,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     for (ipath, _, ibranch, _) in &inner {
         let links = find_dir_links(ipath);
         let admin = admin_lock(c)?;
-        let (_held, ihead, b, keep) = last_look(c, ipath, ibranch.as_deref().unwrap_or(""), Answer::No, force)?;
+        let (_held, ihead, b, keep) = last_look(c, ipath, ibranch.as_deref().unwrap_or(""), Answer::No, force, false)?;
         if let Some(k) = keep {
             let why = keep_text(c, k, &b, ihead.as_deref());
             return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": format!("nested worktree {ipath}: {why}")}));
@@ -738,7 +822,7 @@ pub fn remove(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, f
     let mut rescued: Option<String> = None;
     let busy = used();
     let admin = admin_lock(c)?;
-    let (held, head, branch, keep) = last_look(c, &path, &branch, busy, force)?;
+    let (held, head, branch, keep) = last_look(c, &path, &branch, busy, force, by_sweep)?;
     if let Some(k) = keep {
         return Ok(json!({"ok": false, "sid": sid, "path": path, "reason": keep_text(c, k, &branch, head.as_deref())}));
     }
@@ -1059,7 +1143,15 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
             ts = mtime(&path);
         }
         let recent = ts.map_or(false, |x| t - x < idle_hours * 3600.0);
-        let why = match rules::sweep(spares.contains(&ckey(&path)), r["alive"].as_bool(), recent, f) {
+        let spare = spares.contains(&ckey(&path));
+        let mut what = rules::sweep(spare, r["alive"].as_bool(), recent, f);
+        if what == Sweep::Dirty {
+            what = rules::sweep(spare, r["alive"].as_bool(), recent, settle(c, &path, r["head"].as_str(), f));
+            if what == Sweep::Remove {
+                r["half_deleted"] = json!(true);
+            }
+        }
+        let why = match what {
             Sweep::Remove => None,
             Sweep::Spare => Some("the spare worktree, kept ready for the next session".to_string()),
             Sweep::Live => Some("session alive".to_string()),
@@ -1098,7 +1190,7 @@ pub fn sweep(c: &Cfg, dry_run: bool, idle_hours: f64, submit_unlanded: bool) -> 
             removed.push(r);
             continue;
         }
-        let res = remove(c, Some(&sid), Some(&path), false, false).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
+        let res = remove_as(c, Some(&sid), Some(&path), false, false, true).unwrap_or_else(|e| json!({"ok": false, "reason": e}));
         let ok = res["ok"].as_bool() == Some(true);
         if let (Some(ro), Some(xo)) = (r.as_object_mut(), res.as_object()) {
             for (k, v) in xo {

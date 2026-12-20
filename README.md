@@ -419,6 +419,8 @@ onelane lander resume
 
 `onelane wt sweep --submit-unlanded` also lands the committed work of a session that crashed. A crashed session never runs its Stop or SessionEnd hook, so nothing else picks that work up. Run the sweep from a scheduler every hour: Task Scheduler on Windows, cron on Linux, launchd on macOS. Run it from the main checkout. A session counts as gone once it has written nothing for 6 hours, so the sweep never touches a live session.
 
+The deletion of a worktree can be interrupted, for example when the computer shuts down. That can leave an empty index and a folder with most files missing, and git then reports every file as changed. The sweep removes such a worktree when its session is gone, its commits have landed, and nothing locks or uses it. It first compares every file with the worktree's commit. A file may be missing, or have zero bytes where the commit has content. Any other difference keeps the worktree, and so does a new file that git doesn't ignore. `onelane wt remove` still refuses such a worktree without `--force`.
+
 ## What onelane protects
 
 Removing a worktree is the risky step, so onelane is careful there.
@@ -502,7 +504,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 44 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 54 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 

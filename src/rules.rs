@@ -182,6 +182,88 @@ pub fn may_delete_branch(branch: Answer, forced: bool) -> (r: bool)
     }
 }
 
+/// One way a worktree's files differ from its HEAD.
+#[derive(Clone, Copy, Debug)]
+pub enum Diff {
+    /// HEAD has the file and the disk does not.
+    Missing,
+    /// The file is on disk with other content. `size` is None when it is no plain file or can't be read.
+    Changed { size: Option<u64>, empty_in_head: bool },
+    /// A new file, or anything else.
+    Other,
+}
+
+/// What an interrupted deletion leaves behind. HEAD still has the whole file.
+pub open spec fn damage(d: Diff) -> bool {
+    match d {
+        Diff::Missing => true,
+        Diff::Changed { size, empty_in_head } => size == Some(0u64) && !empty_in_head,
+        Diff::Other => false,
+    }
+}
+
+fn is_damage(d: Diff) -> (r: bool)
+    ensures
+        r <==> damage(d),
+{
+    match d {
+        Diff::Missing => true,
+        Diff::Changed { size, empty_in_head } => match size {
+            Some(n) => n == 0 && !empty_in_head,
+            None => false,
+        },
+        Diff::Other => false,
+    }
+}
+
+/// Was this worktree's deletion started and never finished? `compared`: git compared every file with
+/// HEAD, and `diffs` is all it found.
+pub fn half_deleted(index_empty: Answer, compared: bool, diffs: &Vec<Diff>) -> (r: bool)
+    ensures
+        r <==> (index_empty is Yes && compared && forall|i: int| 0 <= i < diffs.len() ==> damage(#[trigger] diffs[i])),
+{
+    match index_empty {
+        Answer::Yes => {},
+        _ => return false,
+    }
+    if !compared {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < diffs.len()
+        invariant
+            i <= diffs.len(),
+            forall|j: int| 0 <= j < i ==> damage(#[trigger] diffs[j]),
+        decreases diffs.len() - i,
+    {
+        if !is_damage(diffs[i]) {
+            assert(!damage(diffs[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The facts the sweep goes by. In a half-deleted worktree the uncommitted changes are the deletion's
+/// own, so they are no work to lose. Every other reason to keep it still holds.
+pub fn sweep_facts(f: Facts, half: bool) -> (r: Facts)
+    ensures
+        r.clean is Yes <==> (f.clean is Yes || (f.clean is No && half)),
+        r.clean is No ==> f.clean is No,
+        r.locked == f.locked && r.exists == f.exists && r.head_known == f.head_known && r.head == f.head && r.branch == f.branch,
+{
+    let clean = match f.clean {
+        Answer::No => if half {
+            Answer::Yes
+        } else {
+            Answer::No
+        },
+        seen => seen,
+    };
+    Facts { clean, ..f }
+}
+
 /// What the sweep does with one worktree.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sweep {

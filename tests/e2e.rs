@@ -2430,3 +2430,114 @@ fn the_background_worker_inherits_no_handle_of_its_caller() {
     pipe.read_to_end(&mut rest).unwrap(); // returns when the last process that holds the other end lets go
     assert!(t0.elapsed() < Duration::from_secs(30), "the pipe stayed open for {:?}", t0.elapsed());
 }
+
+// ------------------------------------------------------------------ a deletion that was interrupted
+
+/// Sweep with every session counted as closed unless its process runs. Returns what it did with `sid`.
+fn sweep_once(e: &Env, sid: &str) -> (&'static str, Value) {
+    let (_, out) = run(e, &e.main, &["wt", "sweep", "--idle-hours", "0"], &[("ONELANE_ACTIVE_HOURS", "0")], None);
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    for what in ["removed", "kept"] {
+        if let Some(r) = v[what].as_array().unwrap().iter().find(|r| r["sid"] == sid) {
+            return (what, r.clone());
+        }
+    }
+    panic!("{sid} is not in {v}");
+}
+
+#[test]
+fn the_sweep_removes_a_half_deleted_worktree_and_keeps_one_with_work() {
+    let e = setup("halfdeleted");
+    let data = e.main.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    for i in 0..3000 {
+        std::fs::write(data.join(format!("f{i}.txt")), format!("text {i}\n")).unwrap();
+    }
+    std::fs::write(e.main.join("empty.txt"), "").unwrap();
+    git(&e.main, &["add", "-A"]);
+    git(&e.main, &["commit", "-q", "-m", "many files"]);
+    let (sid, path) = session(&e, "dede0001");
+    commit(&path, "mine.txt", "mine\n", "the session's work");
+    assert_eq!(submit(&e, &sid, &[]).1["state"], "landed");
+    std::fs::create_dir_all(path.join("out")).unwrap();
+    std::fs::write(path.join("out").join("report.txt"), "made by the session\n").unwrap();
+
+    // The deletion stopped here: no index, most files gone, some cut to nothing.
+    git(&path, &["read-tree", "--empty"]);
+    for i in 0..2990 {
+        std::fs::remove_file(path.join("data").join(format!("f{i}.txt"))).unwrap();
+    }
+    for i in 2990..2995 {
+        std::fs::write(path.join("data").join(format!("f{i}.txt")), "").unwrap();
+    }
+    let index = PathBuf::from(git(&path, &["rev-parse", "--path-format=absolute", "--git-path", "index"]));
+    let before = std::fs::read(&index).unwrap();
+    let stays = |why: &str| {
+        let was = std::fs::read(&index).unwrap();
+        let (what, r) = sweep_once(&e, &sid);
+        assert_eq!(what, "kept", "{why}: {r}");
+        assert!(path.join("mine.txt").is_file(), "{why}");
+        assert!(std::fs::read(&index).unwrap() == was, "{why}: the check wrote to the index");
+    };
+
+    let last = path.join("data").join("f2999.txt");
+    std::fs::write(&last, "text 2999, edited\n").unwrap();
+    stays("one real edit among thousands of missing files");
+    std::fs::write(&last, "text 2999\n").unwrap();
+
+    std::fs::write(path.join("notes.txt"), "new\n").unwrap();
+    stays("a new file");
+    std::fs::remove_file(path.join("notes.txt")).unwrap();
+
+    let ignore = path.join(".gitignore");
+    let rules = std::fs::read(&ignore).unwrap();
+    std::fs::remove_file(&ignore).unwrap();
+    stays("without .gitignore the session's output counts as a new file");
+    std::fs::write(&ignore, rules).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = path.join("empty.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stays("a change to a file that is empty in HEAD");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    git(&path, &["add", "mine.txt"]);
+    stays("an index that holds a file");
+    git(&path, &["read-tree", "--empty"]);
+
+    git(&e.main, &["worktree", "lock", &path.to_string_lossy()]);
+    stays("a locked worktree");
+    git(&e.main, &["worktree", "unlock", &path.to_string_lossy()]);
+
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let more = git(&path, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "not landed"]);
+    let branch = format!("refs/heads/s/{sid}");
+    git(&path, &["update-ref", &branch, &more]);
+    stays("a commit that has not landed");
+    git(&path, &["update-ref", &branch, &head]);
+
+    let record = e.main.join(".git").join("onelane").join("worktrees").join(format!("{sid}.json"));
+    let was = std::fs::read_to_string(&record).unwrap();
+    let mut open: Value = serde_json::from_str(&was).unwrap();
+    open["pid"] = serde_json::json!(std::process::id());
+    std::fs::write(&record, open.to_string()).unwrap();
+    stays("a session that is open");
+    std::fs::write(&record, was).unwrap();
+
+    let (code, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+    assert_eq!(code, 1, "only the sweep may do this: {v}");
+    assert!(v["reason"].as_str().unwrap().starts_with("dirty"), "{v}");
+
+    // Every reason is gone again, so each one above was what kept it.
+    assert!(std::fs::read(&index).unwrap() == before);
+    let (what, r) = sweep_once(&e, &sid);
+    assert_eq!(what, "removed", "{r}");
+    assert_eq!(r["half_deleted"], true, "{r}");
+    assert!(!path.exists());
+    assert!(e.kept.join(&sid).join("out").join("report.txt").is_file(), "the ignored file was kept: {r}");
+    let left = std::fs::read_dir(e.main.join(".git").join("onelane")).unwrap().flatten().filter(|d| d.file_name().to_string_lossy().starts_with("compare.")).count();
+    assert_eq!(left, 0, "the temporary indexes are gone");
+}
