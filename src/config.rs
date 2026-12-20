@@ -40,6 +40,9 @@ pub struct Cfg {
     pub session_name: Option<String>,
     pub lander_email: Option<String>,
     pub lander_name: String,
+    /// The file events are appended to, and constant fields for every row.
+    pub events: Option<String>,
+    pub event_fields: serde_json::Map<String, Value>,
 }
 
 fn strs(file: &Option<Value>, k: &str) -> Option<Vec<String>> {
@@ -140,6 +143,9 @@ impl Cfg {
             gate_cmds.push(c);
         }
 
+        // A relative path is inside the main checkout, so every session writes the same file.
+        let events = envs("ONELANE_EVENTS").or_else(|| fstr(&file, "events")).filter(|p| p != "0").map(|p| norm(&pj(&main, &p)));
+
         Ok(Cfg {
             main,
             common,
@@ -177,6 +183,8 @@ impl Cfg {
             session_name: fstr(&file, "session_name"),
             lander_email: fstr(&file, "lander_email"),
             lander_name: fstr(&file, "lander_name").unwrap_or_else(|| "onelane-lander".to_string()),
+            events,
+            event_fields: file.as_ref().and_then(|f| f.get("event_fields")).and_then(|v| v.as_object()).cloned().unwrap_or_default(),
         })
     }
 

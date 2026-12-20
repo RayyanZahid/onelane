@@ -13,6 +13,7 @@
 //! The lander never pushes.
 
 use crate::config::Cfg;
+use crate::events::{emit, Event};
 use crate::rules::Answer;
 use crate::secrets;
 use crate::util::*;
@@ -215,6 +216,7 @@ impl<'a> Lander<'a> {
             Ok(x) => x,
             Err(err) => return fail("internal", err),
         };
+        self.event("git.submit", &e, now() - t0, &head, None, None, json!({"entry_id": e["entry_id"], "ref": e["ref"]}));
         if let Some(trunk) = self.rev(&self.c.trunk_ref()) {
             if self.is_ancestor(&head, &trunk) {
                 self.terminal(&e, "landed", json!({"sha": trunk, "files": [], "note": "already on trunk"}));
@@ -222,6 +224,11 @@ impl<'a> Lander<'a> {
             }
         }
         self.finish_submit(e, wait, timeout, lock_wait, t0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event(&self, verb: &str, e: &Value, elapsed_s: f64, subject: &str, files: Option<usize>, error_kind: Option<&str>, extra: Value) {
+        emit(self.c, Event { verb, ok: error_kind.is_none(), elapsed_s, session: &s(e, "session"), subject, files, error_kind, extra });
     }
 
     fn finish_submit(&self, e: Value, wait: bool, timeout: f64, lock_wait: f64, t0: f64) -> Value {
@@ -762,6 +769,7 @@ impl<'a> Lander<'a> {
     }
 
     fn landed(&self, e: &Value, sha: &str, files: Vec<String>, t_start: f64, gate_s: f64, batch_size: usize, note: Option<&str>) -> Value {
+        let n_files = files.len();
         let mut extra = json!({"sha": sha, "files": files, "t_start": t_start, "gate_s": round3(gate_s), "batch_size": batch_size});
         if let Some(n) = note {
             extra["note"] = json!(n);
@@ -773,6 +781,9 @@ impl<'a> Lander<'a> {
         let r = self.terminal(e, "landed", extra);
         self.del_wip(e);
         self.resolve_bounce(e);
+        let waited = t_start - f(e, "t_submit");
+        self.event("git.land", e, f(&r, "t_end") - f(e, "t_submit"), sha, Some(n_files), None,
+            json!({"queue_wait_s": round3(waited), "gate_s": round3(gate_s), "batch_size": batch_size, "entry_id": e["entry_id"]}));
         r
     }
 
@@ -804,6 +815,9 @@ impl<'a> Lander<'a> {
         let mut rec = latest;
         rec["history"] = Value::Array(hist);
         let _ = write_json_atomic(&bfile, &rec);
+        let waited = t_start - f(e, "t_submit");
+        self.event("git.bounce", e, f(&r, "t_end") - f(e, "t_submit"), &s(e, "head"), Some(files.len()), Some(reason),
+            json!({"queue_wait_s": round3(waited), "gate_s": round3(gate_s), "batch_size": 1, "entry_id": e["entry_id"]}));
         r
     }
 

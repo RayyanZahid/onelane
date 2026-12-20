@@ -1189,3 +1189,58 @@ fn identities_come_from_the_settings() {
     assert_eq!(code, 1);
     assert!(v["reason"].as_str().unwrap().contains("{sid}"), "{v}");
 }
+
+#[test]
+fn events_are_written_for_submit_land_bounce_open_and_remove() {
+    let e = setup("events");
+    settings(&e, serde_json::json!({"events": "out/events.jsonl", "event_fields": {"arm": "worktree", "verb": "never this"}}));
+    let (s1, p1) = session(&e, "e7e70001");
+    let (s2, p2) = session(&e, "e7e70002");
+    session(&e, "e7e70002");
+    commit(&p1, "a.txt", "ONE from first\ntwo\nthree\n", "edit a");
+    commit(&p2, "a.txt", "ONE from second\ntwo\nthree\n", "edit a differently");
+    let (_, landed) = submit(&e, &s1, &[]);
+    let (_, bounced) = submit(&e, &s2, &[]);
+    assert_eq!((landed["state"].as_str(), bounced["state"].as_str()), (Some("landed"), Some("bounced")));
+    onelane(&e, &["wt", "remove", "--session", &s1]);
+
+    let text = std::fs::read_to_string(e.main.join("out").join("events.jsonl")).unwrap();
+    let rows: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let verbs: Vec<&str> = rows.iter().map(|r| r["verb"].as_str().unwrap()).collect();
+    assert_eq!(verbs, ["git.worktree_open", "git.worktree_open", "git.worktree_open", "git.submit", "git.land", "git.submit", "git.bounce", "git.worktree_remove"]);
+    for r in &rows {
+        assert_eq!(r["arm"], "worktree", "{r}");
+        assert!(r["ts"].as_str().unwrap().ends_with("+00:00") && r["elapsed_s"].as_f64().unwrap() >= 0.0, "{r}");
+        assert_eq!(r["ok"], r["verb"] != "git.bounce", "{r}");
+    }
+    assert_eq!((&rows[0]["subject"], &rows[0]["session_id"], &rows[0]["extra"]["reused"]), (&Value::from("s/e7e70001"), &Value::from("e7e70001"), &Value::from(false)));
+    assert_eq!(rows[2]["extra"]["reused"], true, "{}", rows[2]);
+    assert_eq!((&rows[3]["subject"], &rows[3]["extra"]["entry_id"]), (&landed["head"], &landed["entry_id"]));
+    let land = &rows[4];
+    assert_eq!((&land["subject"], &land["magnitude"], &land["extra"]["batch_size"]), (&landed["sha"], &Value::from(1), &Value::from(1)), "{land}");
+    assert!(land["extra"]["queue_wait_s"].is_number() && land["extra"]["gate_s"].is_number(), "{land}");
+    let bounce = &rows[6];
+    assert_eq!((&bounce["error_kind"], &bounce["subject"], &bounce["outcome"]), (&Value::from("conflict"), &bounced["head"], &Value::from("expected")), "{bounce}");
+    assert_eq!(rows[7]["extra"]["branch_deleted"], true, "{}", rows[7]);
+}
+
+#[test]
+fn an_event_that_cannot_be_written_holds_nothing_up() {
+    let e = setup("eventsbad");
+    // A folder can't be opened as a file. A named pipe would wait for a reader for ever.
+    std::fs::create_dir_all(e.main.join("out").join("folder")).unwrap();
+    let mut bad = vec!["out/folder", "a.txt/below-a-file.jsonl"];
+    if cfg!(unix) {
+        assert!(Command::new("mkfifo").arg(e.main.join("out").join("pipe")).status().unwrap().success());
+        bad.push("out/pipe");
+    }
+    for (i, path) in bad.into_iter().enumerate() {
+        settings(&e, serde_json::json!({"events": path}));
+        let (sid, wt) = session(&e, &format!("e8e8000{i}"));
+        commit(&wt, &format!("b{i}.txt"), "hello\n", "add a file");
+        let (_, v) = submit(&e, &sid, &[]);
+        assert_eq!(v["state"], "landed", "{path}: {v}");
+        let (_, v) = onelane(&e, &["wt", "remove", "--session", &sid]);
+        assert_eq!(v["ok"], true, "{path}: {v}");
+    }
+}

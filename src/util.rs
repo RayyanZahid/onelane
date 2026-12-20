@@ -20,6 +20,22 @@ pub fn now_ns() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
+/// A time as UTC text, such as 2026-12-20T06:50:07.515+00:00.
+pub fn iso_utc(t: f64) -> String {
+    let ms = (t * 1000.0).round().max(0.0) as i64;
+    let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // Days since 1970 to a calendar date, counting years from March so a leap day comes last.
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let s = ms / 1000;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}+00:00", s / 3600, s / 60 % 60, s % 60, ms % 1000)
+}
+
 pub fn sleep(s: f64) {
     std::thread::sleep(Duration::from_secs_f64(if s > 0.0 { s } else { 0.0 }));
 }
@@ -467,5 +483,16 @@ impl Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = self.f.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn times_are_written_as_utc() {
+        assert_eq!(super::iso_utc(0.0), "1970-01-01T00:00:00.000+00:00");
+        assert_eq!(super::iso_utc(951_782_400.5), "2000-02-29T00:00:00.500+00:00");
+        assert_eq!(super::iso_utc(1_797_749_407.49), "2026-12-20T06:50:07.490+00:00");
+        assert_eq!(super::iso_utc(1_798_761_599.9996), "2027-01-01T00:00:00.000+00:00");
     }
 }
