@@ -2110,10 +2110,8 @@ fn only_a_stale_lock_of_our_own_is_cleared() {
         assert_eq!(std::fs::read_to_string(&lock).unwrap(), other, "not ours to clear");
         assert!(path.join("a.txt").is_file());
     }
-    let mut gone = Command::new("git").arg("version").stdout(Stdio::null()).spawn().unwrap();
-    gone.wait().unwrap();
-    let left = format!("onelane {} 1\n", gone.id());
-    drop(gone); // Windows keeps the process known while a handle to it is open
+    // No system gives out a number this high. That of a process that just ended can be in use again.
+    let left = format!("onelane {} 1\n", 0x7fff_fff0);
 
     // The session it blocked can commit again after its next Stop.
     std::fs::write(&lock, &left).unwrap();
