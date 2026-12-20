@@ -352,6 +352,22 @@ def gate_of_one_submission_bounces_another(r):
 
 
 @case
+def gates_of_a_batch_skipped(r):
+    """Two entries with a gate each land in one batch. Both gates must see the commit that lands."""
+    for sid, name in (("bbbb000b", "b"), ("bbbb000c", "c")):
+        sid, p = r.session(sid)
+        r.commit(p, {f"{name}.txt": "x\n"}, name)
+        r.ol("lander", "stop")
+        r.submit(sid, "--gate-cmd", f"git rev-parse HEAD >> '{r.dir}/{name}.saw'")
+        r.ol("lander", "resume")
+    r.ol("lander", "run", "--once", env={"ONELANE_BATCH": "2"})
+    tip = r.git(r.main, "rev-parse", "HEAD").strip()
+    assert (r.main / "b.txt").exists() and (r.main / "c.txt").exists(), "both should have landed"
+    saw = [f.read_text().split() if (f := r.dir / f"{n}.saw").exists() else [] for n in "bc"]
+    return any(tip not in s for s in saw), f"the commits the two gates saw: {saw}, landed {tip}"
+
+
+@case
 def secret_scan_passes_when_git_fails(r):
     """The scan reads the output of `git diff` without looking at its exit code."""
     sid, p = r.session("bbbb0006")
@@ -681,7 +697,6 @@ def empty_entry_file_slows_everything(r):
 RECORDED = {
     "0.7.1": {
         "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "killed_merge_blocks_later_lands",
-        "gate_of_one_submission_bounces_another",
     },
     "0.7.0": {
         "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "overtaken_entry_false_bounce",

@@ -115,7 +115,6 @@ impl Args {
 
 fn cfg_from(a: &Args) -> Res<Cfg> {
     let mut c = Cfg::load(&Over { repo: a.v("--repo"), root: a.v("--root"), trunk: a.v("--trunk") })?;
-    c.gate_cmds.extend(a.all("--gate-cmd"));
     c.given_gates.extend(a.all("--gate-cmd"));
     if let Some(n) = a.num::<u32>("--max-tries")? {
         c.max_tries = n;
@@ -228,6 +227,10 @@ fn cmd_lander(argv: &[String]) -> Res<i32> {
                 })
                 .collect();
             Ok(out(&Value::Array(rows)))
+        }
+        // A given gate belongs to a submission. Ignoring one here would land work its caller meant to check.
+        "run" if !a.all("--gate-cmd").is_empty() => {
+            Err("lander run takes no --gate-cmd: give it with the submission, or put it in gate_cmds in .onelane.json".to_string())
         }
         "run" => Ok(l.run(a.b("--once"))),
         "stop" => {

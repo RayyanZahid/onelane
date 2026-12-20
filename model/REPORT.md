@@ -1,6 +1,6 @@
 # The landing queue: the model, and where 0.7.1 differs
 
-Every rule holds in the model at the sizes below, and every deliberate fault is caught. The code of 0.7.1 still differs from the model in nine ways. Four were shown by running the program, and five come from reading the code. None of them loses a commit.
+Every rule holds in the model at the sizes below, and every deliberate fault is caught. The code of 0.7.1 still differs from the model in eight ways. Three were shown by running the program, and five come from reading the code. None of them loses a commit.
 
 This is a bounded check. TLC, the program that checks TLA+ models, visited every state up to the sizes below. It says nothing certain about larger ones, and it proves nothing about the Rust code.
 
@@ -12,7 +12,7 @@ The `model` workflow runs when a pull request changes `model/`, `src/lander.rs`,
 
 - [`OneLane.tla`](OneLane.tla) is the model.
 - [`check.py`](check.py) names every run and what it must show.
-- [`code_differences.py`](code_differences.py) holds 37 cases that drive the real program. `RECORDED` says which ones differ. When you fix one, take its name out, or the job fails.
+- [`code_differences.py`](code_differences.py) holds 38 cases that drive the real program. `RECORDED` says which ones differ. When you fix one, take its name out, or the job fails.
 
 ## What does the model say?
 
@@ -47,7 +47,7 @@ Each entry gets two tries. These runs check every rule except the last one:
 
 `R8_EntriesEnd` was checked with one session at three sizes, up to 19,216 states. The short job repeats smaller sizes of both kinds.
 
-The runs named `v071-*` put differences 3 and 6 below into the model together. Every rule still holds except `R1b_NoEditLost` and `R5b_QueuedHasRef`, which those two break. The largest of these runs has 5,616,250 states.
+The runs named `v071-*` put differences 2 and 5 below into the model together. Every rule still holds except `R1b_NoEditLost` and `R5b_QueuedHasRef`, which those two break. The largest of these runs has 5,616,250 states.
 
 The pass is not empty. All 36 actions of the design ran, 34 named situations had to be visited, and a run with no commits allowed is reported as a failure.
 
@@ -55,33 +55,31 @@ The pass is not empty. All 36 actions of the design ran, 34 named situations had
 
 Yes, all 28 runs with a fault, each by the rule it was aimed at. Two put in what 0.7.1 does, 12 put in what earlier versions did, and 14 are our own, such as dropping the lock, skipping the gate or treating an unknown answer as yes. `FAULTS` in `check.py` lists them.
 
-The cases can see faults too. On 0.4.0, 35 of the 37 differ, and the other two describe harm that came in with 0.5. On 0.7.0, 9 differ.
+The cases can see faults too. On 0.4.0, 36 of the 38 differ, and the other two describe harm that came in with 0.5. On 0.7.0, 9 differ.
 
 ## Where does 0.7.1 differ?
 
-33 of the 37 cases match the model. The rest are ranked here by harm. None of them loses a commit.
+35 of the 38 cases match the model. The rest are ranked here by harm. None of them loses a commit.
 
 ### Shown by running the program
 
-**1. The gate of one submission can bounce another. Medium, and it needs no failure.** A gate given with `--gate-cmd` is stored with its own entry. The process that submitted it also adds that gate to every entry it lands while it drains the queue (`src/lander.rs:1030`). If it fails, another session's commit bounces as `gate_failed` for a gate that session never asked for. Gates in `.onelane.json` are meant for everyone and are not affected. Case `gate_of_one_submission_bounces_another`.
+**1. A merge killed half way stops every later land. Medium, and rare.** It takes the death of the lander and its `git merge` together, as in a power cut. Git leaves `index.lock` and half-written files in the main checkout. Other sessions then bounce as `main_busy` until a person cleans up. Nothing committed is lost. Case `killed_merge_blocks_later_lands`.
 
-**2. A merge killed half way stops every later land. Medium, and rare.** It takes the death of the lander and its `git merge` together, as in a power cut. Git leaves `index.lock` and half-written files in the main checkout. Other sessions then bounce as `main_busy` until a person cleans up. Nothing committed is lost. Case `killed_merge_blocks_later_lands`.
+**2. An edit saved between the last check and the delete is lost. Low.** The gap is a few milliseconds, and the README says so. No git lock can stop an editor. Case `edit_after_the_check_deleted`.
 
-**3. An edit saved between the last check and the delete is lost. Low.** The gap is a few milliseconds, and the README says so. No git lock can stop an editor. Case `edit_after_the_check_deleted`.
-
-**4. A commit landed by a version before 0.5.1 can come back after a revert. Low.** Those versions wrote no landing record. The README explains it under "Upgrading from a version before 0.5.1". Case `upgrade_undoes_a_revert`.
+**3. A commit landed by a version before 0.5.1 can come back after a revert. Low.** Those versions wrote no landing record. The README explains it under "Upgrading from a version before 0.5.1". Case `upgrade_undoes_a_revert`.
 
 ### From reading only
 
-**5. Nobody may be left to retry. Medium.** The background worker gives up after 600 seconds (`src/hook.rs:333`), and one slow gate can use all of that. If the session has ended, its entry waits for another land or for `onelane wt sweep --submit-unlanded`.
+**4. Nobody may be left to retry. Medium.** The background worker gives up after 600 seconds (`src/hook.rs:333`), and one slow gate can use all of that. If the session has ended, its entry waits for another land or for `onelane wt sweep --submit-unlanded`.
 
-**6. The submitter records an entry as landed without the lock. Low.** `submit` (`src/lander.rs:285`) does this when the commit is already on trunk. A lander that holds the same entry can write "queued" over it after the wip ref is gone. The model shows this state, and also that no rule about lost or false results breaks.
+**5. The submitter records an entry as landed without the lock. Low.** `submit` (`src/lander.rs:285`) does this when the commit is already on trunk. A lander that holds the same entry can write "queued" over it after the wip ref is gone. The model shows this state, and also that no rule about lost or false results breaks.
 
-**7. The sweep uses an old answer about who is alive. Low.** It lists every worktree once and may then spend minutes on the first ones. The check for processes inside the folder still protects a session that is running there.
+**6. The sweep uses an old answer about who is alive. Low.** It lists every worktree once and may then spend minutes on the first ones. The check for processes inside the folder still protects a session that is running there.
 
-**8. Most state files are not forced to disk. Low.** `src/util.rs:289` writes and renames without a sync, so a power cut can lose a queue entry. Landing records are synced.
+**7. Most state files are not forced to disk. Low.** `src/util.rs:289` writes and renames without a sync, so a power cut can lose a queue entry. Landing records are synced.
 
-**9. A merge whose number was never written down is trusted for five minutes only. Low.** The lander writes the number of its `git merge` right after it starts it (`src/lander.rs:746`). If the lander dies in the instant between the two, the next one waits five minutes and then goes on, because nothing can say whether that merge still runs.
+**8. A merge whose number was never written down is trusted for five minutes only. Low.** The lander writes the number of its `git merge` right after it starts it (`src/lander.rs:746`). If the lander dies in the instant between the two, the next one waits five minutes and then goes on, because nothing can say whether that merge still runs.
 
 ## What did 0.7.1 fix?
 
@@ -94,10 +92,11 @@ Each of these has a case that differs on 0.7.0 and matches now.
 | The land of an older entry hid the bounce of a newer one | `older_land_hides_a_bounce` |
 | A lander ignored an earlier merge after five minutes | `long_merge_is_ignored` |
 | A commit added to a branch during its delete lost its name | `commit_during_the_branch_delete_lost` |
+| A gate given with one submission bounced other sessions' entries | `gate_of_one_submission_bounces_another` |
 
 ## What is not covered?
 
-- Uncommitted edits: every rule above assumes nobody saves one in the gap of difference 3.
+- Uncommitted edits: every rule above assumes nobody saves one in the gap of difference 2.
 - A person only adds commits to trunk, and nobody resets it.
 - `R8_EntriesEnd` assumes that failures stop at some point, that something keeps starting a lander, and that every git and gate command ends.
 - Amended and rebased history, batches larger than one, bounce notices, ports, kept files and nested worktrees are not in the model. Some cases cover them.

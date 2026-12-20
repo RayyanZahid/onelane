@@ -26,8 +26,9 @@ pub struct Cfg {
     pub port_base: u32,
     pub sequence_dirs: Vec<String>,
     pub link_node_modules: bool,
+    /// The gates of the settings file, which every entry runs.
     pub gate_cmds: Vec<String>,
-    /// The ones among them that this call was given, by flag or environment. Each submission keeps its own.
+    /// The gates this call was given, by flag or environment. They are stored with what it submits and run for nothing else.
     pub given_gates: Vec<String>,
     pub gate_on_candidate: bool,
     pub secret_scan: bool,
@@ -219,9 +220,8 @@ impl Cfg {
             user_name = "onelane".to_string();
         }
 
-        let mut gate_cmds = strs(&file, "gate_cmds").unwrap_or_default();
+        let gate_cmds = strs(&file, "gate_cmds").unwrap_or_default();
         let given_gates: Vec<String> = envs("ONELANE_GATE_CMD").into_iter().collect();
-        gate_cmds.extend(given_gates.iter().cloned());
 
         // A relative path is inside the main checkout, so every session writes the same file.
         let events = envs("ONELANE_EVENTS").or_else(|| fstr(&file, "events")).filter(|p| p != "0").map(|p| norm(&pj(&main, &p)));

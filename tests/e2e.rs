@@ -2440,6 +2440,55 @@ fn a_gate_given_with_a_submission_runs_in_any_lander() {
     assert!(e.main.join("b.txt").is_file());
 }
 
+#[test]
+fn a_gate_given_with_a_submission_does_not_run_for_others() {
+    let e = setup("othersgate");
+    let (s1, p1) = session(&e, "fc000012");
+    let (s2, p2) = session(&e, "fc000013");
+    commit(&p1, "b.txt", "b\n", "b");
+    commit(&p2, "c.txt", "c\n", "c");
+    queue(&e, &s1, &[]);
+    // This process lands both entries, and only the second one asked for the gate.
+    let (_, v) = submit(&e, &s2, &["--gate-cmd", "exit 3"]);
+    assert_eq!((&v["state"], &v["reason"]), (&Value::from("bounced"), &Value::from("gate_failed")), "{v}");
+    let (_, a) = onelane(&e, &["lander", "status", "--session", &s1]);
+    assert_eq!(a[0]["state"], "landed", "{a}");
+    // The same holds for a gate in the environment of whoever lands.
+    commit(&p1, "d.txt", "d\n", "d");
+    queue(&e, &s1, &[]);
+    run(&e, &e.main, &["lander", "run", "--once"], &[("ONELANE_GATE_CMD", "exit 3")], None);
+    assert!(e.main.join("d.txt").is_file());
+    // A lander has no submission to store a gate with, so it refuses one.
+    commit(&p1, "f.txt", "f\n", "f");
+    queue(&e, &s1, &[]);
+    let (code, _) = run(&e, &e.main, &["lander", "run", "--once", "--gate-cmd", "exit 0"], &[], None);
+    assert!(code != 0 && !e.main.join("f.txt").exists());
+    // The gates of the settings file run for every entry.
+    settings(&e, serde_json::json!({"gate_cmds": ["exit 4"]}));
+    onelane_ok(&e, &["lander", "run", "--once"]);
+    let (_, a) = onelane(&e, &["lander", "status", "--session", &s1]);
+    assert!(a.as_array().unwrap().iter().any(|x| x["reason"] == "gate_failed" && x["detail"].as_str().unwrap().contains("exit 4")), "{a}");
+    assert!(!e.main.join("f.txt").exists());
+}
+
+#[test]
+fn a_batch_runs_the_gates_of_every_member_on_what_lands() {
+    let e = setup("batchgates");
+    let seen = |n: &str| e.main.parent().unwrap().join(format!("{n}.gate-saw"));
+    for (id, file) in [("fc000014", "b"), ("fc000015", "c")] {
+        let (sid, path) = session(&e, id);
+        commit(&path, &format!("{file}.txt"), "x\n", file);
+        queue(&e, &sid, &["--gate-cmd", &format!("git rev-parse HEAD >> \"{}\"", seen(file).display())]);
+    }
+    onelane_ok(&e, &["lander", "run", "--once", "--batch", "2"]);
+    assert!(e.main.join("b.txt").is_file() && e.main.join("c.txt").is_file());
+    let landed = git(&e.main, &["rev-parse", "HEAD"]);
+    for file in ["b", "c"] {
+        // One line each, so both landed in one batch.
+        assert_eq!(std::fs::read_to_string(seen(file)).unwrap().trim(), landed, "the gate of {file}");
+    }
+}
+
 /// Say when the lander may try an entry again, in seconds from now.
 fn try_again_in(e: &Env, sid: &str, n: u32, seconds: f64) {
     let file = e.main.join(format!(".git/onelane/entries/{sid}/{n}.json"));

@@ -20,6 +20,7 @@ onelane removes the sharing. Each session works in its own worktree on its own b
 - The lander waits for a merge that an earlier lander left running, however long it takes.
 - A commit that reaches a branch just before onelane deletes it keeps the branch.
 - On Windows, removing a worktree no longer makes other git commands fail with "Permission denied" on `.git/config`.
+- A gate given with one submission no longer runs for other sessions' commits, and `lander run` refuses `--gate-cmd`.
 
 ### 0.7.0
 
@@ -362,7 +363,7 @@ The sequence check is for numbered files such as database migrations. Two sessio
 
 A gate command runs on the candidate, which is trunk with the submission replayed onto it. The lander checks the candidate out into a temporary worktree at `<root>.gate`, gives it the same links and copies a session gets, and runs each gate command there. So a command like `npm test` or `pytest` tests the code that's about to land. The lander removes the folder after the gates finish, unlinking the shared folders first.
 
-A gate given with one submission, by `--gate-cmd` or `ONELANE_GATE_CMD`, is stored with it and runs whichever process lands it.
+A gate given with one submission, by `--gate-cmd` or `ONELANE_GATE_CMD`, is stored with it. It runs whichever process lands that submission, and for no other, except that a batch runs the gates of all its members. `lander run` submits nothing, so it refuses `--gate-cmd` and ignores `ONELANE_GATE_CMD`.
 
 A gate command is done when it exits. A process it leaves running in the background doesn't hold up the queue. On Windows such a process can keep the folder in use, and then the next land uses `<root>.gate2`.
 
