@@ -6,7 +6,8 @@
 //!   onelane hook prompt        UserPromptSubmit: show a bounce to the session that owns it, once.
 //!   onelane hook session-end   SessionEnd: remove the worktree once its work has landed.
 //!
-//! Every hook fails open: an error prints nothing and exits 0.
+//! Every hook fails open: an error exits 0 and prints nothing. A settings file that can't be used is
+//! the exception. Nothing lands then, so the person is told.
 
 use crate::config::{Cfg, Over};
 use crate::lander::Lander;
@@ -122,8 +123,14 @@ fn made_for_claude(common: &str, head: &str) -> bool {
     read_json(&meta).map(|m| m["kind"].as_str() == Some("claude-worktree")).unwrap_or(false)
 }
 
-fn cfg_for(w: &Wt) -> Option<Cfg> {
-    Cfg::load(&Over { repo: Some(w.main.clone()), root: None, trunk: None }).ok()
+fn cfg_for(w: &Wt) -> Res<Cfg> {
+    Cfg::load(&Over { repo: Some(w.main.clone()), root: None, trunk: None })
+}
+
+/// Claude Code shows `systemMessage` to the person.
+fn tell_person(why: &str) -> i32 {
+    println!("{}", json!({"systemMessage": format!("onelane: {why} Your commits stay in this worktree, and the first turn that ends after the fix submits them.")}));
+    0
 }
 
 fn log(c: &Cfg, rec: Value) {
@@ -172,7 +179,7 @@ pub fn subagent_stop() -> i32 {
             return 0;
         }
         // The parent session shows a bounce of this subagent, which is gone by then.
-        if let (Some(p), Some(c)) = (detect(&session), cfg_for(&w)) {
+        if let (Some(p), Ok(c)) = (detect(&session), cfg_for(&w)) {
             let rec = json!({"sid": w.sid, "wt": w.wt, "branch": w.branch, "ts": now()});
             let _ = write_json_atomic(&pj(&children_dir(&c.state_dir(), &p.sid), &format!("{}.json", w.sid)), &rec);
         }
@@ -199,8 +206,8 @@ pub fn stop() -> i32 {
 
 fn stop_in(data: &Value, w: Wt) -> i32 {
     let c = match cfg_for(&w) {
-        Some(c) => c,
-        None => return 0,
+        Ok(c) => c,
+        Err(e) => return tell_person(&e),
     };
     let st = git_in(&w.wt, &["status", "--porcelain"]);
     if !st.ok() {
@@ -300,9 +307,14 @@ pub fn worker_submit(job_text: &str) -> i32 {
         job["head"].as_str().unwrap_or("").to_string(),
         job["main"].as_str().unwrap_or("").to_string(),
     );
-    let c = match Cfg::load(&Over { repo: Some(main), root: None, trunk: None }) {
+    let c = match Cfg::load(&Over { repo: Some(main.clone()), root: None, trunk: None }) {
         Ok(c) => c,
-        Err(_) => return 0,
+        Err(_) => {
+            // Forget that this commit was handed over, so the next Stop tries again or says why not.
+            let state = pj(&pj(&main, ".git"), "onelane");
+            let _ = std::fs::remove_file(pj(&pj(&pj(&state, "hook"), "submitted"), &format!("{sid}.json")));
+            return 0;
+        }
     };
     let t0 = now();
     // Wait until the entry lands or bounces. A deferred entry (a dirty main checkout, say) is
@@ -388,6 +400,9 @@ fn show_bounce(event: &str) -> i32 {
     // A subagent's tool calls in the session worktree reach PostToolUse too, and it could take in a
     // bounce meant for the session. So another subagent's bounce waits for the person's next prompt.
     let with_children = event == "UserPromptSubmit";
+    if let Some(Err(why)) = envs("ONELANE_MAIN").filter(|_| with_children).map(|m| crate::config::settings(&m)) {
+        return tell_person(&why);
+    }
     if quiet_without_git(&cwd_of(&data), with_children) {
         return 0;
     }
@@ -396,8 +411,8 @@ fn show_bounce(event: &str) -> i32 {
         None => return 0,
     };
     let c = match cfg_for(&w) {
-        Some(c) => c,
-        None => return 0,
+        Ok(c) => c,
+        Err(_) => return 0,
     };
     let mut shown: Vec<(String, String, String)> = Vec::new(); // text, ack file, entry
     let mut add = |w: &Wt, child: bool| {
@@ -530,14 +545,12 @@ fn main_of(cwd: &str) -> Option<String> {
     Some(parent(&gd))
 }
 
-/// A repository where `onelane init` ran: per-worktree config is on and trunk is pinned.
-fn onelane_repo(main: &str) -> Option<Cfg> {
-    let c = Cfg::load(&Over { repo: Some(main.to_string()), root: None, trunk: None }).ok()?;
-    if wt::ext_on(&c.main) && std::path::Path::new(&pj(&c.state_dir(), "trunk")).is_file() {
-        Some(c)
-    } else {
-        None
-    }
+/// A repository where `onelane init` ran: per-worktree config is on and trunk is pinned. Settings that
+/// can't be used are an error, because without them it would look like a repository without onelane.
+fn onelane_repo(main: &str) -> Res<Option<Cfg>> {
+    let c = Cfg::load(&Over { repo: Some(main.to_string()), root: None, trunk: None })?;
+    let on = wt::ext_on(&c.main) && std::path::Path::new(&pj(&c.state_dir(), "trunk")).is_file();
+    Ok(Some(c).filter(|_| on))
 }
 
 fn hex8(parts: &[&str]) -> String {
@@ -569,7 +582,14 @@ pub fn worktree_create() -> i32 {
         }
     };
     let head = git_in(&cwd, &["rev-parse", "HEAD"]).text();
-    match onelane_repo(&main) {
+    let repo = match onelane_repo(&main) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("onelane: no worktree made for {name}: {e}");
+            return 1;
+        }
+    };
+    match repo {
         Some(c) => {
             let claude_sid = data["session_id"].as_str().unwrap_or("").to_string();
             let sid = hex8(&[&claude_sid, &name, &now_ns().to_string()]);
@@ -637,7 +657,14 @@ pub fn worktree_remove() -> i32 {
             return 1;
         }
     };
-    if let Some(c) = onelane_repo(&main) {
+    let repo = match onelane_repo(&main) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("onelane: {path} kept: {e}");
+            return 1;
+        }
+    };
+    if let Some(c) = repo {
         let rows = wt::list_wt(&c).unwrap_or_default();
         if let Some(row) = rows.iter().find(|r| r["path"].as_str().map(ckey) == Some(ckey(&path))) {
             let sid = row["sid"].as_str().unwrap_or("").to_string();
@@ -696,8 +723,11 @@ pub fn session_end() -> i32 {
         None => return 0,
     };
     let c = match cfg_for(&w) {
-        Some(c) => c,
-        None => return 0,
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("onelane: {} kept: {e}", w.wt);
+            return 0;
+        }
     };
     // Only the session that owns the worktree may retire it. A nested claude inherits this
     // session's environment, and its SessionEnd must not remove the worktree its parent is using.

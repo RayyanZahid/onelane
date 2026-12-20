@@ -1839,3 +1839,55 @@ fn the_extra_lock_keeps_onelane_and_a_python_lander_apart() {
     assert!(py("try", &after).status().unwrap().success());
     assert_eq!(std::fs::read_to_string(&after).unwrap(), "free", "and it is free again after the land");
 }
+
+// ------------------------------------------------------------------ faults the queue model found (2026-12-20)
+
+#[test]
+fn broken_settings_stop_every_land_and_the_person_is_told() {
+    let e = setup("badsettings");
+    settings(&e, serde_json::json!({"gate_cmds": []}));
+    let file = e.main.join(".onelane.json");
+    let (sid, path) = session(&e, "fa000001");
+    commit(&path, "a.txt", "ONE\ntwo\nthree\n", "edit a");
+
+    // This submission waits for a clean main checkout, so its lander runs while the file breaks.
+    std::fs::write(e.main.join("a.txt"), "someone is editing\n").unwrap();
+    let branch = format!("s/{sid}");
+    let mut waiting = Command::new(env!("CARGO_BIN_EXE_onelane"))
+        .args(["lander", "submit", "--session", &sid, "--ref", &branch, "--wait", "--timeout", "60", "--retry-base", "0.2", "--max-tries", "50"])
+        .current_dir(&e.main)
+        .env("ONELANE_ROOT", &e.root)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let entry = e.main.join(format!(".git/onelane/entries/{sid}/1.json"));
+    let has = |text: &str| std::fs::read_to_string(&entry).map_or(false, |t| t.contains(text));
+    wait_for("the first try", || has("main_dirty_overlap"));
+    std::fs::write(&file, "{\"gate_cmds\": [\"exit 1\"]").unwrap();
+    git(&e.main, &["checkout", "--", "a.txt"]);
+    wait_for("the hold", || has("settings_broken"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(has("\"queued\""), "the entry stays queued");
+    assert!(std::fs::read_to_string(e.main.join("a.txt")).unwrap().starts_with("one"), "nothing landed");
+
+    for bad in ["{\"gate_cmds\": [\"exit 1\"]", "{\"gate_cmds\": \"exit 1\"}", "{\"gate_cmds\": [1]}", "{\"secret_scan\": \"yes\"}", "[]", ""] {
+        std::fs::write(&file, bad).unwrap();
+        let (code, v) = onelane(&e, &["lander", "run", "--once"]);
+        assert_eq!(code, 1, "{bad}: {v}");
+        assert!(v["reason"].as_str().unwrap().contains(".onelane.json"), "{bad}: {v}");
+    }
+    let (ps, ms) = hook_env(&e, &path);
+    let env = [("ONELANE", "1"), ("ONELANE_SESSION_WT", ps.as_str()), ("ONELANE_MAIN", ms.as_str())];
+    let input = serde_json::json!({"cwd": ps, "name": "agent-x"}).to_string();
+    for hook in ["stop", "prompt"] {
+        let (code, out) = run(&e, &path, &["hook", hook], &env, Some(&input));
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{hook}: {out}"));
+        assert!(code == 0 && v["systemMessage"].as_str().unwrap().contains(".onelane.json"), "{hook}: {v}");
+    }
+    assert_eq!(run(&e, &path, &["hook", "worktree-create"], &env, Some(&input)).0, 1);
+
+    // A byte order mark, as Windows editors write, is fine.
+    std::fs::write(&file, "\u{feff}{\"gate_cmds\": []}").unwrap();
+    assert!(waiting.wait().unwrap().success());
+    assert!(std::fs::read_to_string(e.main.join("a.txt")).unwrap().starts_with("ONE"), "it lands once the file is fixed");
+}

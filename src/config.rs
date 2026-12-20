@@ -2,6 +2,7 @@
 //! where session worktrees live, what to link into them and which gates to run.
 //! Order of precedence: command-line flag, environment variable, `.onelane.json`, default.
 
+use crate::rules::{self, Answer, Settings};
 use crate::util::*;
 use serde_json::Value;
 
@@ -74,6 +75,67 @@ fn fmap(file: &Option<Value>, k: &str) -> Vec<(String, String)> {
     obj.into_iter().flatten().filter(|(k, _)| !k.is_empty() && !k.contains(['=', '\0'])).filter_map(|(k, v)| Some((k.clone(), text(v)?))).collect()
 }
 
+/// What is wrong with the settings that decide what may land, or None.
+fn wrong_type(v: &Value) -> Option<String> {
+    if !v.is_object() {
+        return Some("it is not a JSON object".to_string());
+    }
+    for k in ["gate_cmds", "sequence_dirs"] {
+        let ok = v.get(k).map_or(true, |x| x.as_array().map_or(false, |a| a.iter().all(|s| s.is_string())));
+        if !ok {
+            return Some(format!("{k} must be a list of texts"));
+        }
+    }
+    for k in ["secret_scan", "gate_on_candidate"] {
+        if v.get(k).map_or(false, |x| !x.is_boolean()) {
+            return Some(format!("{k} must be true or false"));
+        }
+    }
+    for k in ["trunk", "extra_lock"] {
+        if v.get(k).map_or(false, |x| !x.is_string() && !x.is_null()) {
+            return Some(format!("{k} must be a text"));
+        }
+    }
+    None
+}
+
+/// Whether one settings file exists, and what it holds or why it can't be used.
+fn read_settings(path: &str) -> (Answer, Res<Value>) {
+    let mut last = (Answer::Unknown, Err(String::new()));
+    for _ in 0..5 {
+        last = match std::fs::read_to_string(path) {
+            Ok(t) => match serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')) {
+                Ok(v) => return (Answer::Yes, wrong_type(&v).map_or(Ok(v), Err)),
+                Err(e) => (Answer::Yes, Err(format!("it is not valid JSON: {e}"))),
+            },
+            // A link to a missing file is a settings file that can't be read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
+                return (Answer::No, Err(String::new()));
+            }
+            Err(e) => (Answer::Unknown, Err(format!("it can't be read: {e}"))),
+        };
+        sleep(0.05); // an editor may be in the middle of saving it
+    }
+    last
+}
+
+/// The settings file of the main checkout, or None when there is none. One that can't be used is an
+/// error: going on without it would land work with no gates.
+pub fn settings(main: &str) -> Res<Option<Value>> {
+    for name in [".onelane.json", ".berth.json"] {
+        let path = pj(main, name);
+        let (exists, read) = read_settings(&path);
+        match (rules::settings(exists, read.is_ok()), read) {
+            (Settings::Absent, _) => {}
+            (Settings::Good, Ok(v)) => return Ok(Some(v)),
+            (_, r) => {
+                return Err(format!("{path} can't be used: {}. Nothing lands until it is fixed.", r.err().unwrap_or_default()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The main checkout: the flag, else $ONELANE_MAIN, else the parent of the common git dir.
 pub fn main_checkout(explicit: Option<&str>) -> Res<String> {
     if let Some(p) = explicit {
@@ -105,7 +167,7 @@ impl Cfg {
         let main = main_checkout(o.repo.as_deref())?;
         let common = canon(&git_must(&main, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
         migrate_old_state(&common);
-        let file = read_json(&pj(&main, ".onelane.json")).or_else(|| read_json(&pj(&main, ".berth.json")));
+        let file = settings(&main)?;
 
         let trunk = o
             .trunk
