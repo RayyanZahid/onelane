@@ -268,20 +268,29 @@ fn stop_in(data: &Value, w: Wt) -> i32 {
         // Still queued (a dirty main checkout, say): submit is idempotent and drains the queue again.
         (prev["n"].as_u64().unwrap_or(1), prev["ref"].as_str().unwrap_or("").to_string())
     } else {
-        let mut n = prev["n"].as_u64().unwrap_or(0);
+        let mut highest = 0;
         let refs = git_in(&w.wt, &["for-each-ref", "--format=%(refname)", &format!("refs/heads/wip/{}/", w.sid)]);
         for r in refs.raw().lines() {
             if let Some(x) = r.trim().rsplit('/').next().and_then(|t| t.parse::<u64>().ok()) {
-                n = n.max(x);
+                highest = highest.max(x);
             }
         }
-        (n + 1, format!("wip/{}/{}", w.sid, n + 1))
+        // Without the list, the next number can belong to a ref that is the only name of a commit.
+        let n = match rules::next_wip(refs.ok(), highest, prev["n"].as_u64().unwrap_or(0)) {
+            Some(n) => n,
+            None => {
+                log(&c, json!({"event": "wip-list-failed", "sid": w.sid, "head": head, "error": refs.err()}));
+                eprintln!("[onelane] git could not list the wip refs; nothing submitted, the next Stop tries again");
+                return 0;
+            }
+        };
+        (n, format!("wip/{}/{n}", w.sid))
     };
     if rf.is_empty() {
         return 0;
     }
     if !same_head {
-        let o = git_in(&w.wt, &["update-ref", &format!("refs/heads/{rf}"), &head]);
+        let o = git_in(&w.wt, &["update-ref", &format!("refs/heads/{rf}"), &head, ""]); // "": only when there is no such ref
         if !o.ok() {
             log(&c, json!({"event": "update-ref-failed", "sid": w.sid, "ref": rf, "error": o.err()}));
             eprintln!("[onelane] update-ref {rf} failed; nothing submitted");

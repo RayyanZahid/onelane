@@ -5,7 +5,7 @@
 #   sh model/check.sh                the small sizes and every fault
 #   sh model/check.sh only NAME ...  these runs, see `python3 model/check.py --list-large`
 #   sh model/check.sh code           the code of this checkout
-#   sh model/check.sh code 0.4.0     the old code, where the cases must find the faults
+#   sh model/check.sh code 0.7.0     an old version, or 0.4.0: the cases must find its faults
 #
 # The code is built in a copy. Java and TLC are downloaded once into
 # $ONELANE_MODEL_TOOLS (default model/.tools), with fixed versions and checksums.
@@ -34,14 +34,15 @@ SUMS
     --workers "${TLC_WORKERS:-2}" --heap "${TLC_HEAP:-2}" "$@"
   ;;
 code)
-  version=${1:-0.7.0}
+  version=${1:-0.7.1}
   build=$tools/build-$version
   rm -rf "$build/src" && mkdir -p "$build"
-  if [ "$version" = 0.4.0 ]; then
-    git -C "$here/.." archive f140ab3 src Cargo.toml | tar x -C "$build"
-  else
-    for f in src Cargo.toml Cargo.lock rust-toolchain.toml; do cp -R "$here/../$f" "$build/"; done
-  fi
+  case $version in
+  0.4.0) git -C "$here/.." archive f140ab3 src Cargo.toml > "$build/src.tar" ;;
+  0.7.0) git -C "$here/.." archive 8d80d43 src Cargo.toml Cargo.lock rust-toolchain.toml > "$build/src.tar" ;;
+  *) for f in src Cargo.toml Cargo.lock rust-toolchain.toml; do cp -R "$here/../$f" "$build/"; done ;;
+  esac
+  [ ! -f "$build/src.tar" ] || tar xf "$build/src.tar" -C "$build"
   (cd "$build" && PATH=$PATH:$HOME/.cargo/bin nice -n 10 cargo build -q -j2)
   exec nice -n 10 python3 "$here/code_differences.py" "$build/target/debug/onelane" --as "$version"
   ;;

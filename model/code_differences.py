@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Where onelane's code differs from OneLane.tla, each shown on the real binary.
 
-    python3 code_differences.py <onelane binary> [--as 0.7.0] [--only NAME ...]
+    python3 code_differences.py <onelane binary> [--as 0.7.1] [--only NAME ...]
 
 Every case builds a throwaway repository and drives the binary through its command
 line. "DIFFERS" means the harm happened. The exit code is 0 when every case does what
-RECORDED says for that version, so a fix or a relapse shows up. `--as 0.4.0` runs them
-on the version that had nearly all of these faults, which shows that the cases can
-see a fault at all.
+RECORDED says for that version, so a fix or a relapse shows up. `--as 0.4.0` and
+`--as 0.7.0` are for binaries of those versions, which had faults that are fixed now.
+They show that the cases can see a fault at all.
 
 Some cases put a small `git` wrapper first on PATH, to stop or kill a process at an
 exact step. The wrapper runs the real git for everything else.
@@ -522,6 +522,16 @@ def failed_listing_overwrites_a_wip_ref(r):
     return before and not r.reachable(sha), f"bounced commit on a ref before={before}, after={r.reachable(sha)}"
 
 
+@case
+def commit_during_the_branch_delete_lost(r):
+    """The branch gets one more commit after its landed check and before it is deleted."""
+    sid, p = r.session("cccc0012")
+    late = r.git(r.main, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late")
+    shim = r.shim(f'case "$*" in *"branch -D s/{sid}"* | *"update-ref"*"-d refs/heads/s/{sid}"*) $REAL -C {r.main} update-ref refs/heads/s/{sid} {late};; esac')
+    v = r.ol("wt", "remove", "--session", sid, env=shim)
+    return not r.reachable(late), f"remove ok={v['ok']}, branch deleted={v['branch_deleted']}, late commit on a ref={r.reachable(late)}"
+
+
 # ---------------------------------------------------------------- something is stuck
 
 @case
@@ -596,6 +606,31 @@ def merge_outlives_its_lander(r):
 
 
 @case
+def long_merge_is_ignored(r):
+    """As above, and that merge has been running for more than five minutes."""
+    sid, p = r.session("dddd0008")
+    r.commit(p, {"b.txt": "b\n"}, "b")
+    env = r.shim('''case "$*" in *"merge --ff-only"*)
+  if [ ! -f $D/first ]; then touch $D/first; sleep 36; $REAL "$@"; echo "first $?" >> $D/log; exit 0; fi
+  echo "second starts" >> $D/log;; esac''')
+    one = r.popen("lander", "submit", "--session", sid, "--ref", f"s/{sid}", env=env)
+    while not (r.dir / "first").exists():
+        time.sleep(0.05)
+    time.sleep(0.5)  # for the mark to name the process
+    one.kill()
+    one.wait()
+    mark = r.state / "merge.json"
+    if mark.exists():
+        m = json.loads(mark.read_text())
+        mark.write_text(json.dumps({**m, "started": m["started"] - 400}))
+    r.ol("lander", "run", "--once", env=env)
+    e = r.entries(sid)[0]
+    time.sleep(7)
+    log = (r.dir / "log").read_text().split("\n") if (r.dir / "log").exists() else [""]
+    return log[0] == "second starts", f"first in the log: {log[0]!r}, the entry meanwhile: {e['state']} ({e.get('reason')})"
+
+
+@case
 def landed_worktree_never_removed(r):
     """Trunk changed near the edit, so the replayed patch has other context and another patch id."""
     body = [f"line {i}\n" for i in range(12)]
@@ -629,9 +664,11 @@ def empty_entry_file_slows_everything(r):
 
 # The cases that differ, by version.
 RECORDED = {
+    "0.7.1": {"edit_after_the_check_deleted", "upgrade_undoes_a_revert", "killed_merge_blocks_later_lands"},
     "0.7.0": {
         "edit_after_the_check_deleted", "upgrade_undoes_a_revert", "overtaken_entry_false_bounce",
         "older_land_hides_a_bounce", "failed_listing_overwrites_a_wip_ref", "killed_merge_blocks_later_lands",
+        "long_merge_is_ignored", "commit_during_the_branch_delete_lost",
     },
     # These two came later. 0.4.0 refused to remove the amended worktree, and its patch comparison
     # took the reverted commit for landed.
@@ -653,7 +690,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary")
     ap.add_argument("--only", nargs="*")
-    ap.add_argument("--as", dest="version", default="0.7.0", choices=RECORDED)
+    ap.add_argument("--as", dest="version", default="0.7.1", choices=RECORDED)
     a = ap.parse_args()
     binary = str(pathlib.Path(a.binary).resolve())
     cases = [f for f in CASES if not a.only or f.__name__ in a.only]

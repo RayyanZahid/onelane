@@ -357,6 +357,70 @@ pub fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM: it exists
 }
 
+/// What `process_born` says of a process that has ended and is only waiting to be collected.
+const ENDED: &str = "ended";
+
+/// When a process started, in words that no later process with the same number shares. None when the
+/// system does not say.
+#[cfg(target_os = "linux")]
+pub fn process_born(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The program's name comes first, in brackets, and can hold anything.
+    let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    if matches!(*rest.first()?, "Z" | "X") {
+        return Some(ENDED.to_string());
+    }
+    // Counted from the start of the machine, so the id of that start belongs to it.
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("{} {}", boot.trim(), rest.get(19)?))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_born(pid: u32) -> Option<String> {
+    let o = Command::new("ps")
+        .args(["-o", "stat=", "-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    let (state, born) = text.trim().split_once(char::is_whitespace)?;
+    Some(if state.starts_with('Z') { ENDED.to_string() } else { born.split_whitespace().collect::<Vec<_>>().join(" ") })
+}
+
+#[cfg(windows)]
+pub fn process_born(pid: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetProcessTimes(h: *mut std::ffi::c_void, born: *mut [u32; 2], ended: *mut [u32; 2], kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if h.is_null() {
+            return None;
+        }
+        let (mut born, mut ended, mut kernel, mut user) = ([0u32; 2], [0u32; 2], [0u32; 2], [0u32; 2]);
+        let got = GetProcessTimes(h, &mut born, &mut ended, &mut kernel, &mut user);
+        CloseHandle(h);
+        if got == 0 { None } else { Some(format!("{} {}", born[1], born[0])) }
+    }
+}
+
+/// Does the process that had this number and was born at `born` still run? `born` is empty when that
+/// was not written down.
+pub fn same_process(pid: u32, born: &str) -> Answer {
+    if pid == 0 {
+        return Answer::Unknown;
+    }
+    if !pid_alive(pid) {
+        return Answer::No;
+    }
+    match process_born(pid) {
+        Some(b) if b == ENDED => Answer::No,
+        Some(b) if !born.is_empty() => if b == born { Answer::Yes } else { Answer::No },
+        _ => Answer::Unknown,
+    }
+}
+
 /// This process and every process above it. Whoever asks for a removal may stand in the folder.
 #[cfg(unix)]
 fn own_line(parent_of: impl Fn(u32) -> Option<u32>) -> Vec<u32> {
@@ -807,6 +871,17 @@ impl Drop for Lock {
 
 #[cfg(test)]
 mod tests {
+    use super::{process_born, same_process, Answer};
+
+    #[test]
+    fn a_process_is_told_from_a_later_one_with_its_number() {
+        let me = std::process::id();
+        let born = process_born(me).expect("the system says when this process started");
+        assert_eq!(same_process(me, &born), Answer::Yes);
+        assert_eq!(same_process(me, "another time"), Answer::No);
+        assert_eq!(same_process(me, ""), Answer::Unknown);
+        assert_eq!(same_process(0, &born), Answer::Unknown);
+    }
     #[test]
     fn sha1_matches_the_standard() {
         assert_eq!(super::sha1_hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");

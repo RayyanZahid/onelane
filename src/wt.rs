@@ -649,6 +649,29 @@ fn branch_exists(c: &Cfg, branch: &str) -> bool {
     git_in(&c.main, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).code != 1
 }
 
+/// Delete a branch whose commits have landed, or that a person gave up. Err says why it stays. git is
+/// given the commit that was checked, so a commit that reaches the branch after the check keeps it.
+fn delete_branch(c: &Cfg, branch: &str, forced: bool) -> Res<()> {
+    let name = format!("refs/heads/{branch}");
+    let at = git_must(&c.main, &["rev-parse", "--verify", "-q", &name])?;
+    // `git branch -D` looks for this itself, and `git update-ref` does not.
+    let used = registered(&c.main)?.values().any(|r| r.branch.as_deref() == Some(branch));
+    if !rules::may_delete_branch(landed_commit(c, &at), used, forced) {
+        return Err(if used {
+            format!("{branch} is checked out in another worktree")
+        } else {
+            format!("{branch} is not contained in {} (unlanded work kept)", c.trunk)
+        });
+    }
+    git_must(&c.main, &["update-ref", "--no-deref", "-d", &name, &at])?;
+    // The branch's settings go too. git rewrites the file even when there are none, so ask first.
+    let mine = format!("branch.{branch}.");
+    if git_in(&c.main, &["config", "--local", "--name-only", "--list"]).raw().lines().any(|l| l.starts_with(&mine)) {
+        let _ = git_in(&c.main, &["config", "--local", "--remove-section", &format!("branch.{branch}")]);
+    }
+    Ok(())
+}
+
 /// Everything the rules need to know about one worktree.
 pub fn facts(c: &Cfg, path: &str, head: Option<&str>, branch: &str, locked: bool) -> Facts {
     let exists = Path::new(path).is_dir();
@@ -806,9 +829,7 @@ fn remove_as(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, fo
         git_must(&c.main, &["worktree", "remove", "--force", ipath])?;
         drop(admin);
         if let Some(b) = ibranch {
-            if rules::may_delete_branch(landed_commit(c, &format!("refs/heads/{b}")), false) {
-                let _ = git_in(&c.main, &["branch", "-D", b]);
-            }
+            let _ = delete_branch(c, b, false);
         }
         nested_removed.push(ipath.clone());
     }
@@ -865,10 +886,9 @@ fn remove_as(c: &Cfg, session: Option<&str>, path: Option<&str>, force: bool, fo
     let mut branch_deleted = false;
     let mut branch_kept: Option<String> = None;
     if branch_exists(c, &branch) {
-        if rules::may_delete_branch(landed_commit(c, &format!("refs/heads/{branch}")), force_branch) {
-            branch_deleted = git_in(&c.main, &["branch", "-D", &branch]).ok();
-        } else {
-            branch_kept = Some(format!("{branch} is not contained in {} (unlanded work kept)", c.trunk));
+        match delete_branch(c, &branch, force_branch) {
+            Ok(()) => branch_deleted = true,
+            Err(why) => branch_kept = Some(why),
         }
     }
     let _ = std::fs::remove_file(&mpath);

@@ -105,7 +105,25 @@ impl<'a> Lander<'a> {
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
-        self.g(&["merge-base", "--is-ancestor", a, b]).ok()
+        self.holds(b, a) == Answer::Yes
+    }
+
+    /// Does the history of `of` hold `commit`?
+    fn holds(&self, of: &str, commit: &str) -> Answer {
+        match self.g(&["merge-base", "--is-ancestor", commit, of]).code {
+            0 => Answer::Yes,
+            1 => Answer::No,
+            _ => Answer::Unknown,
+        }
+    }
+
+    /// Does git still have this commit?
+    fn exists(&self, commit: &str) -> Answer {
+        match self.g(&["cat-file", "-e", commit]).code {
+            0 => Answer::Yes,
+            1 => Answer::No,
+            _ => Answer::Unknown,
+        }
     }
 
     fn changed(&self, a: &str, b: &str) -> Res<Vec<String>> {
@@ -124,18 +142,22 @@ impl<'a> Lander<'a> {
 
     /// Did a merge that a dead lander started end? Two at once would leave the main checkout with files
     /// of both. Waits up to 30 seconds. The caller holds the lander lock, so the mark is not its own.
-    fn merge_ended(&self) -> bool {
+    fn merge_ended(&self) -> Res<()> {
         let t0 = now();
         loop {
             let mark = read_json(&self.merge_mark());
-            let (pid, age) = mark.as_ref().map_or((0, 0.0), |m| (u(m, "pid") as u32, now() - f(m, "started")));
             // Pid 0: the lander died while it started git, and nobody knows the number.
-            let running = if pid == 0 { age < 10.0 } else { pid_alive(pid) };
+            let (pid, born, age) = mark.as_ref().map_or((0, String::new(), 0.0), |m| (u(m, "pid") as u32, s(m, "born"), now() - f(m, "started")));
+            let running = same_process(pid, &born);
             if rules::may_merge(mark.is_some(), running, age > 300.0) {
-                return true;
+                return Ok(());
             }
             if now() - t0 > 30.0 {
-                return false;
+                return Err(if running == Answer::Yes {
+                    format!("a git merge that an earlier lander started still runs in the main checkout, as process {pid}. Nothing lands until it ends")
+                } else {
+                    "an earlier lander died while its git merge ran, and that merge may still run. Landing goes on when it has ended, or after five minutes".to_string()
+                });
             }
             sleep(0.1);
         }
@@ -243,7 +265,7 @@ impl<'a> Lander<'a> {
         };
         let full = format!("refs/heads/{wip}");
         if self.rev(&full).as_deref() != Some(head) {
-            let o = self.g(&["update-ref", "-m", &format!("onelane submit {sid}/{n}"), &full, head]);
+            let o = self.g(&["update-ref", "-m", &format!("onelane submit {sid}/{n}"), &full, head, ""]); // "": only when there is no such ref
             if !o.ok() {
                 let _ = std::fs::remove_file(self.entry_path(sid, n));
                 return Err(format!("update-ref {full}: {}", o.err()));
@@ -395,8 +417,8 @@ impl<'a> Lander<'a> {
                 done.extend(hold("settings_broken", why));
                 break;
             }
-            if !self.merge_ended() {
-                done.extend(hold("waiting_for_merge", "a git merge that an earlier lander started is still running in the main checkout".to_string()));
+            if let Err(why) = self.merge_ended() {
+                done.extend(hold("main_busy", why));
                 break;
             }
             // Another program may move the same trunk. Its lock is held from reading trunk to the
@@ -719,7 +741,7 @@ impl<'a> Lander<'a> {
         // LC_ALL=C keeps git's messages in English, because the refusal is read below.
         // The merge can outlive this process, so leave a mark for the next lander.
         let mark = |pid: u32| {
-            let _ = write_json_atomic(&self.merge_mark(), &json!({"pid": pid, "started": now()}));
+            let _ = write_json_atomic(&self.merge_mark(), &json!({"pid": pid, "born": process_born(pid), "started": now()}));
         };
         mark(0);
         let p = git(
@@ -788,6 +810,35 @@ impl<'a> Lander<'a> {
             }
         }
         answer
+    }
+
+    /// Has the commit of this entry landed, by itself or in a newer submission of the same session?
+    fn landed_anyhow(&self, e: &Value) -> Answer {
+        let head = s(e, "head");
+        let exists = self.exists(&head);
+        let alone = match (crate::wt::recorded(self.c, &head), exists) {
+            (Answer::Yes, _) => Answer::Yes,
+            (r, Answer::No) => r, // trunk can't hold a commit that is gone
+            _ => crate::wt::landed_commit(self.c, &head),
+        };
+        let mut carried = Answer::No;
+        if alone != Answer::Yes && exists != Answer::No {
+            for x in self.entries(Some(&s(e, "session"))).iter().filter(|x| u(x, "n") > u(e, "n")) {
+                let newer = s(x, "head");
+                if self.exists(&newer) == Answer::No {
+                    continue; // and git can never say what it held
+                }
+                match rules::carried(self.holds(&newer, &head), crate::wt::landed_commit(self.c, &newer)) {
+                    Answer::Yes => {
+                        carried = Answer::Yes;
+                        break;
+                    }
+                    Answer::Unknown => carried = Answer::Unknown,
+                    Answer::No => {}
+                }
+            }
+        }
+        rules::landed_in(alone, carried)
     }
 
     /// The newest commit that landed from this branch before `seq`, when `head` does not hold it any
@@ -901,11 +952,7 @@ impl<'a> Lander<'a> {
             let mut members: Vec<(Value, String, Vec<String>)> = Vec::new();
             for e in &group {
                 let head = s(e, "head");
-                let exists = match self.g(&["cat-file", "-e", &head]).code {
-                    0 => Answer::Yes,
-                    1 => Answer::No,
-                    _ => Answer::Unknown,
-                };
+                let exists = self.exists(&head);
                 if rules::may_say_gone(exists) {
                     // `bounce` records it as landed when trunk holds it under another id.
                     results.push(self.bounce(e, "ref_gone", Vec::new(), "submitted commit no longer exists", t_start, 0.0));
@@ -1099,15 +1146,24 @@ impl<'a> Lander<'a> {
 
     fn bounce(&self, e: &Value, reason: &str, files: Vec<String>, detail: &str, t_start: f64, gate_s: f64) -> Value {
         let sid = s(e, "session");
-        let head = s(e, "head");
-        let on_trunk = match crate::wt::recorded(self.c, &head) {
-            Answer::Yes => Answer::Yes,
-            _ => crate::wt::landed_commit(self.c, &head),
-        };
+        let on_trunk = self.landed_anyhow(e);
         if on_trunk == Answer::Yes {
             if let Some(trunk) = self.rev(&self.c.trunk_ref()).filter(|t| self.is_ancestor(t, &self.c.trunk_ref())) {
                 return self.landed(e, &trunk, Vec::new(), t_start, gate_s, 1, Some("already on trunk"));
             }
+        }
+        // It stays queued and is tried again soon. This does not count as a try.
+        let wait = |why: String| -> Value {
+            let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
+            cur["reason"] = json!(reason);
+            cur["files"] = json!(files);
+            cur["detail"] = json!(format!("{detail} ({why})"));
+            cur["next_try_at"] = json!(now() + (self.c.retry_base_s * 4.0).min(self.c.retry_cap_s));
+            let _ = self.save(&cur);
+            cur
+        };
+        if on_trunk != Answer::No {
+            return wait(format!("git could not say whether {} already holds this commit, so this is tried again", self.c.trunk));
         }
         let fix = self.bounce_fix(&sid, reason, &s(e, "rewrote"));
         let bfile = self.bounce_file(&sid);
@@ -1126,14 +1182,7 @@ impl<'a> Lander<'a> {
         rec["history"] = Value::Array(hist);
         let told = write_json_atomic(&bfile, &rec);
         if !rules::may_bounce(on_trunk, told.is_ok()) {
-            let mut cur = self.load(&s(e, "entry_id")).unwrap_or_else(|| e.clone());
-            cur["reason"] = json!(reason);
-            cur["files"] = json!(files);
-            cur["detail"] = json!(format!("{detail} (the notice for the session could not be written to {bfile}, so this is tried again: {})",
-                told.err().unwrap_or_default()));
-            cur["next_try_at"] = json!(now() + (self.c.retry_base_s * 4.0).min(self.c.retry_cap_s));
-            let _ = self.save(&cur);
-            return cur;
+            return wait(format!("the notice for the session could not be written to {bfile}, so this is tried again: {}", told.err().unwrap_or_default()));
         }
         let (r, _) = self.terminal(
             e,
@@ -1168,10 +1217,31 @@ impl<'a> Lander<'a> {
         format!("fix the gate failure in `detail`, commit, then: {resubmit}")
     }
 
+    /// Has the session amended or rebased a bounced commit, so that only its wip refs still hold it?
+    fn replaced(&self, commit: &str) -> Answer {
+        let o = self.g(&["for-each-ref", "--contains", commit, "--format=%(refname)", "refs/heads"]);
+        if !o.ok() {
+            return if self.exists(commit) == Answer::No { Answer::Yes } else { Answer::Unknown };
+        }
+        if o.text().lines().all(|l| l.starts_with("refs/heads/wip/")) { Answer::Yes } else { Answer::No }
+    }
+
+    /// `e` has landed. Mark the session's bounce notice as settled, if this land answers it.
     fn resolve_bounce(&self, e: &Value) {
         let bfile = self.bounce_file(&s(e, "session"));
         if let Some(mut rec) = read_json(&bfile) {
             if rec.is_object() && rec.get("resolved").and_then(|v| v.as_bool()) != Some(true) {
+                let (about, commit) = (s(&rec, "entry_id"), s(&rec, "head"));
+                let same = about == s(e, "entry_id");
+                let newer = about.rsplit_once('/').and_then(|x| x.1.parse::<u64>().ok()).map_or(false, |n| u(e, "n") > n);
+                let (holds, replaced) = if same || !newer {
+                    (Answer::Unknown, Answer::Unknown) // the answer does not depend on them
+                } else {
+                    (self.holds(&s(e, "head"), &commit), self.replaced(&commit))
+                };
+                if !rules::settles_notice(same, newer, holds, replaced) {
+                    return;
+                }
                 rec["resolved"] = json!(true);
                 rec["resolved_by"] = json!(s(e, "entry_id"));
                 rec["resolved_at"] = json!(now());

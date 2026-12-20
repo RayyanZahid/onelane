@@ -12,6 +12,14 @@ onelane removes the sharing. Each session works in its own worktree on its own b
 
 ## What's new in each version
 
+### 0.7.1
+
+- The Stop hook never reuses the name of a `wip/` ref, so a bounced commit can't lose its only name.
+- A submission whose commits landed as part of a newer one ends as landed, and no longer as `overtaken`.
+- A bounce notice stays until the work it is about has landed or the session has replaced it.
+- The lander waits for a merge that an earlier lander left running, however long it takes.
+- A commit that reaches a branch just before onelane deletes it keeps the branch.
+
 ### 0.7.0
 
 - Two sessions that start at the same moment never get the same ready-made worktree.
@@ -203,7 +211,7 @@ Windows may show a SmartScreen warning the first time. Choose "More info" and "R
 
 Each release also has a `SHA256SUMS` file, written by the same CI run that built the binaries. To check your download matches, run `sha256sum -c SHA256SUMS --ignore-missing` on Linux, or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, in the folder that holds both files. On Windows, compare the output of `Get-FileHash onelane-windows-x86_64.exe` with the line in the file. Release tags are signed, and GitHub shows them as Verified.
 
-Check the install with `onelane version`. It prints `onelane 0.7.0`.
+Check the install with `onelane version`. It prints `onelane 0.7.1`.
 
 To build it yourself, install Rust and run this in the repository.
 
@@ -330,9 +338,11 @@ The usual reason is `conflict`, which means trunk changed the same lines. The fi
 
 The reason `main_dirty_overlap` means your main checkout has uncommitted edits to a file the land touches. The lander never overwrites those edits. The background worker the Stop hook started keeps retrying after 2, 4, 8, 16 and 32 seconds, and bounces after the sixth try. The worker keeps going after the session ends, so the land goes through if you commit or undo your edit within about a minute. After the bounce, the hourly sweep below lands it once the main checkout is clean.
 
+The reason `main_busy` means git could not move the main checkout, or a merge that an earlier lander started is still running there. In the second case nothing bounces. The detail names the process, and landing goes on when it ends.
+
 The reason `merge_commit` means the branch holds a merge commit, which the lander can't replay. The bounce shows how to turn the branch into one plain commit with the same files. Don't rebase it, because a rebase drops the merge commit and any work only it holds.
 
-The reason `overtaken` means a newer submission from the same session landed while this one was waiting, and this one would still have changed trunk. Landing it could bring back something the session has since taken out. Its commits stay on the branch named in `ref`, so cherry-pick any you still want.
+The reason `overtaken` means a newer submission from the same session landed while this one was waiting, and this one's commits are not part of it and would still have changed trunk. Landing it could bring back something the session has since taken out. Its commits stay on the branch named in `ref`, so cherry-pick any you still want.
 
 The reason `rewritten` means the session amended, dropped or squashed a commit after it had landed, and trunk still differs from the files the session submitted. Suppose a commit lands with a file you didn't want, and you amend the file out. The amended commit adds nothing to trunk, and the file is still there. To land your files as they are now, run `git reset --soft <landed commit> && git commit`; the bounce gives the id. The new commit holds only what changed since the land, so check it with `git show --stat`. To keep what trunk has, run `git rebase <trunk>`. `onelane wt sync` stops with the same advice, because a rebase would drop the amended commit. If trunk already matches the files you submitted, the rewritten commit counts as landed and nothing bounces.
 
@@ -552,7 +562,7 @@ The rules that decide whether a worktree may be deleted, whether a commit counts
 
 The proof doesn't cover git itself, or whether onelane asks git the right question. A test covers that by running random sessions against a real git and checking after every step that each piece of work can still be found.
 
-`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 60 ways, one at a time, and fails unless Verus refuses every one.
+`bash proofs/prove.sh` runs the proof on Linux. It then breaks the rules in 71 ways, one at a time, and fails unless Verus refuses every one.
 
 ## Tests
 

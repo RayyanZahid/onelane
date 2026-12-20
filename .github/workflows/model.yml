@@ -51,12 +51,12 @@ jobs:
         env:
           RUN: ${{ matrix.run }}
 
-  # The real program: this checkout, and 0.4.0, where the cases must find the faults.
+  # The real program: this checkout, then two old versions, where the cases must find the faults.
   code:
     strategy:
       fail-fast: false
       matrix:
-        version: ["0.7.0", "0.4.0"]
+        version: ["0.7.1", "0.7.0", "0.4.0"]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
