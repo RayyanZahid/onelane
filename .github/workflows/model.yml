@@ -1,0 +1,68 @@
+name: model
+# The TLA+ model of the landing queue. It takes longer than the other checks, so it runs only when
+# the model or the lander changes, or when someone starts it by hand.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["model/**", "src/lander.rs", "src/rules.rs", ".github/workflows/model.yml"]
+
+# Like ci.yml: GitHub's hosted machines only. Never add a self-hosted runner to this public repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: model-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TLC_WORKERS: 4
+  TLC_HEAP: 8
+
+jobs:
+  # The small sizes, and every deliberate fault.
+  faults:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh model/check.sh
+
+  # check.py names the large runs, so none can be left out here.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runs: ${{ steps.list.outputs.runs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "runs=$(python3 model/check.py --list-large)" >> "$GITHUB_OUTPUT"
+  large:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh model/check.sh only "$RUN"
+        env:
+          RUN: ${{ matrix.run }}
+
+  # The real program: this checkout, and 0.4.0, where the cases must find the faults.
+  code:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["0.7.0", "0.4.0"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sh model/check.sh code "$VERSION"
+        env:
+          VERSION: ${{ matrix.version }}
